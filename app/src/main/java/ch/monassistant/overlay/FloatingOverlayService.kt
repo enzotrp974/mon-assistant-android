@@ -31,10 +31,13 @@ import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import ch.monassistant.MainActivity
 import ch.monassistant.R
+import ch.monassistant.core.model.DraftLanguage
+import ch.monassistant.core.model.DraftMessage
 import ch.monassistant.core.model.OverlayMode
 import ch.monassistant.core.model.UserProfile
 import ch.monassistant.core.runtime.LaunchIntents
 import ch.monassistant.core.runtime.MonAssistantRuntime
+import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -467,7 +470,19 @@ class FloatingOverlayService : Service() {
         )
         when (insertionResult) {
             ch.monassistant.core.model.InsertionResult.INSERTED_DIRECTLY,
-            ch.monassistant.core.model.InsertionResult.INSERTED_VIA_PASTE -> showUndoChip()
+            ch.monassistant.core.model.InsertionResult.INSERTED_VIA_PASTE -> {
+                MonAssistantRuntime.autoLearner?.learnInBackground(
+                    validatedDraft = DraftMessage(
+                        id = "express-${UUID.randomUUID()}",
+                        body = cleanText,
+                        language = DraftLanguage.FRENCH,
+                        targetPackage = snapshot.packageName
+                    ),
+                    context = snapshot,
+                    profile = profile
+                )
+                showUndoChip()
+            }
             ch.monassistant.core.model.InsertionResult.COPIED_ONLY ->
                 showTransientExpressMessage("Copié dans le presse-papiers", 2_200L)
             ch.monassistant.core.model.InsertionResult.FAILED ->
@@ -519,6 +534,7 @@ class FloatingOverlayService : Service() {
             root.findViewById<View>(R.id.express_undo_container).visibility = View.GONE
             root.findViewById<View>(R.id.express_pulse_container).visibility = View.GONE
             root.findViewById<ProgressBar>(R.id.express_progress).visibility = View.GONE
+            root.findViewById<View>(R.id.express_btn_expand).visibility = View.GONE
             root.findViewById<View>(R.id.express_btn_stop).visibility = View.GONE
             root.findViewById<TextView>(R.id.express_status_text).text = message
         }
@@ -554,6 +570,11 @@ class FloatingOverlayService : Service() {
             .also { inflated ->
                 inflated.findViewById<ImageButton>(R.id.express_btn_cancel).setOnClickListener {
                     finishExpressToBubbleOrHidden()
+                }
+                inflated.findViewById<View>(R.id.express_btn_expand).setOnClickListener {
+                    cancelExpressSession()
+                    removeExpressBarView()
+                    triggerHoldFeedbackAndLaunchMain()
                 }
                 inflated.findViewById<View>(R.id.express_btn_stop).setOnClickListener {
                     expressRecorder?.stopAndFinish()
@@ -598,6 +619,7 @@ class FloatingOverlayService : Service() {
         root.findViewById<View>(R.id.express_undo_container).visibility = View.GONE
         root.findViewById<View>(R.id.express_pulse_container).visibility = View.VISIBLE
         root.findViewById<ProgressBar>(R.id.express_progress).visibility = View.GONE
+        root.findViewById<View>(R.id.express_btn_expand).visibility = View.VISIBLE
         root.findViewById<View>(R.id.express_btn_stop).visibility = View.VISIBLE
         root.findViewById<TextView>(R.id.express_status_text).text = "Je t'écoute..."
     }
@@ -608,6 +630,7 @@ class FloatingOverlayService : Service() {
         root.findViewById<View>(R.id.express_undo_container).visibility = View.GONE
         root.findViewById<View>(R.id.express_pulse_container).visibility = View.GONE
         root.findViewById<ProgressBar>(R.id.express_progress).visibility = View.VISIBLE
+        root.findViewById<View>(R.id.express_btn_expand).visibility = View.GONE
         root.findViewById<View>(R.id.express_btn_stop).visibility = View.GONE
         root.findViewById<TextView>(R.id.express_status_text).text = "Correction en cours..."
     }
@@ -763,7 +786,9 @@ class FloatingOverlayService : Service() {
             (bounds.height * KEYBOARD_TOP_RATIO).toInt()
         }
         val minY = topSafeY(bounds)
-        return (keyboardTop - viewHeightPx - dpToPx(10)).coerceAtLeast(minY)
+        // Leave clear breathing room above the chat compose/Send bar (WhatsApp, Messages, Gmail)
+        // so the bubble and Express bar never obscure the Send button or typed draft.
+        return (keyboardTop - viewHeightPx - dpToPx(COMPOSE_BAR_CLEARANCE_DP)).coerceAtLeast(minY)
     }
 
     private fun bubbleSizePx(): Int = dpToPx(68)
@@ -774,6 +799,7 @@ class FloatingOverlayService : Service() {
         private const val NOTIFICATION_CHANNEL_ID = "mon_assistant_overlay_channel"
         private const val NOTIFICATION_ID = 4101
         private const val EDGE_MARGIN_DP = 12
+        private const val COMPOSE_BAR_CLEARANCE_DP = 78
         private const val EDGE_SNAP_DURATION_MS = 220L
         private const val UNDO_CHIP_DURATION_MS = 5_000L
         private const val KEYBOARD_TOP_RATIO = 0.56f
