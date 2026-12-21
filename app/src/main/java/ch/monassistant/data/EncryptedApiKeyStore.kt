@@ -64,7 +64,8 @@ class EncryptedApiKeyStore(
             GeminiModelConfig(
                 liveModel = decoded.liveModel.ifBlank { GeminiModelConfig.DEFAULT_LIVE_MODEL },
                 fastModel = decoded.fastModel.ifBlank { GeminiModelConfig.DEFAULT_FAST_MODEL },
-                voiceName = decoded.voiceName.ifBlank { GeminiModelConfig.DEFAULT_VOICE_NAME }
+                voiceName = decoded.voiceName.ifBlank { GeminiModelConfig.DEFAULT_VOICE_NAME },
+                lastModelRefreshMs = decoded.lastModelRefreshMs.coerceAtLeast(0L)
             )
         } catch (_: Exception) {
             GeminiModelConfig()
@@ -75,7 +76,8 @@ class EncryptedApiKeyStore(
         val sanitized = GeminiModelConfig(
             liveModel = config.liveModel.ifBlank { GeminiModelConfig.DEFAULT_LIVE_MODEL },
             fastModel = config.fastModel.ifBlank { GeminiModelConfig.DEFAULT_FAST_MODEL },
-            voiceName = config.voiceName.ifBlank { GeminiModelConfig.DEFAULT_VOICE_NAME }
+            voiceName = config.voiceName.ifBlank { GeminiModelConfig.DEFAULT_VOICE_NAME },
+            lastModelRefreshMs = config.lastModelRefreshMs.coerceAtLeast(0L)
         )
         writeStringLocked(KEY_MODEL_CONFIG, json.encodeToString(sanitized))
     }

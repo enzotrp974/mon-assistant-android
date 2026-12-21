@@ -84,19 +84,30 @@ fun upsertMemoryEntry(
     }
 
     val newestExisting = matching.maxByOrNull { it.updatedAtMs }
+    val existingManual = matching.filter { !it.isAutoLearned }.maxByOrNull { it.updatedAtMs }
     val mergedUsageCount = (matching.maxOfOrNull { it.usageCount } ?: 0) + 1
-    val anyManual = matching.any { !it.isAutoLearned } || !incoming.isAutoLearned
+    val anyManual = existingManual != null || !incoming.isAutoLearned
 
-    val winner = if (newestExisting != null && incoming.updatedAtMs < newestExisting.updatedAtMs) {
-        newestExisting.copy(
-            usageCount = maxOf(newestExisting.usageCount, mergedUsageCount),
-            isAutoLearned = !anyManual
-        )
-    } else {
-        incoming.copy(
-            usageCount = if (matching.isEmpty()) incoming.usageCount.coerceAtLeast(1) else mergedUsageCount,
-            isAutoLearned = !anyManual
-        )
+    val winner = when {
+        // Never let an automatic heuristic overwrite a manual entry saved by Enzo.
+        existingManual != null && incoming.isAutoLearned -> {
+            existingManual.copy(
+                usageCount = maxOf(existingManual.usageCount, mergedUsageCount),
+                isAutoLearned = false
+            )
+        }
+        newestExisting != null && incoming.updatedAtMs < newestExisting.updatedAtMs -> {
+            newestExisting.copy(
+                usageCount = maxOf(newestExisting.usageCount, mergedUsageCount),
+                isAutoLearned = !anyManual
+            )
+        }
+        else -> {
+            incoming.copy(
+                usageCount = if (matching.isEmpty()) incoming.usageCount.coerceAtLeast(1) else mergedUsageCount,
+                isAutoLearned = !anyManual
+            )
+        }
     }
 
     val combined = (listOf(winner) + remaining).sortedWith(

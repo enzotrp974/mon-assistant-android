@@ -31,9 +31,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Chat
+import androidx.compose.material.icons.automirrored.rounded.ShortText
+import androidx.compose.material.icons.automirrored.rounded.Undo
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
@@ -45,6 +46,7 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.ThumbUp
 import androidx.compose.material.icons.rounded.Translate
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.CircularProgressIndicator
@@ -107,6 +109,7 @@ fun AssistantMainScreen(
     onToggleKaraokePlayback: () -> Unit,
     onSpeakDraftFromOffset: (Int) -> Unit = {},
     onQuickRewrite: (QuickRewriteAction) -> Unit = {},
+    onUndoQuickRewrite: () -> Unit = {},
     onDraftUsed: () -> Unit = {},
     onInsertDraft: () -> Unit,
     onModifyDraftByVoice: () -> Unit,
@@ -212,13 +215,11 @@ fun AssistantMainScreen(
                         onDraftUsed()
                         onShowFeedback("Message copié !", false)
                     },
-                    onShare = {
-                        onDraftUsed()
-                        shareDraftIntent(context, draft)
-                    },
+                    onShare = { shareDraftIntent(context, draft) },
                     onToggleKaraoke = onToggleKaraokePlayback,
                     onSpeakDraftFromOffset = onSpeakDraftFromOffset,
                     onQuickRewrite = onQuickRewrite,
+                    onUndoQuickRewrite = onUndoQuickRewrite,
                     onInsertDraft = onInsertDraft,
                     onModifyByVoice = { withMicPermission(true) },
                     onNewMessage = onNewMessage,
@@ -592,6 +593,7 @@ private fun DraftReviewContent(
     onToggleKaraoke: () -> Unit,
     onSpeakDraftFromOffset: (Int) -> Unit,
     onQuickRewrite: (QuickRewriteAction) -> Unit,
+    onUndoQuickRewrite: () -> Unit,
     onInsertDraft: () -> Unit,
     onModifyByVoice: () -> Unit,
     onNewMessage: () -> Unit,
@@ -705,7 +707,9 @@ private fun DraftReviewContent(
                         QuickRewriteChipsRow(
                             language = draft.language,
                             rewritingAction = state.rewritingAction,
-                            onSelect = onQuickRewrite
+                            canUndo = state.previousDraftBeforeRewrite != null,
+                            onSelect = onQuickRewrite,
+                            onUndo = onUndoQuickRewrite
                         )
                         modifyButton()
                         if (canInsert) copyButton(AssistantButtonRole.OUTLINE) else shareButton()
@@ -717,7 +721,9 @@ private fun DraftReviewContent(
                 QuickRewriteChipsRow(
                     language = draft.language,
                     rewritingAction = state.rewritingAction,
-                    onSelect = onQuickRewrite
+                    canUndo = state.previousDraftBeforeRewrite != null,
+                    onSelect = onQuickRewrite,
+                    onUndo = onUndoQuickRewrite
                 )
             }
 
@@ -765,7 +771,9 @@ private fun DraftReviewContent(
 private fun QuickRewriteChipsRow(
     language: DraftLanguage,
     rewritingAction: QuickRewriteAction?,
-    onSelect: (QuickRewriteAction) -> Unit
+    canUndo: Boolean,
+    onSelect: (QuickRewriteAction) -> Unit,
+    onUndo: () -> Unit
 ) {
     val translateAction = if (language == DraftLanguage.PORTUGUESE) {
         QuickRewriteAction.TO_FRENCH
@@ -781,13 +789,46 @@ private fun QuickRewriteChipsRow(
         modifier = Modifier
             .fillMaxWidth()
             .horizontalScroll(rememberScrollState()),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
+        if (canUndo && rewritingAction == null) {
+            Surface(
+                onClick = onUndo,
+                color = MonAssistantColors.TerracottaSoft,
+                contentColor = MonAssistantColors.TerracottaInk,
+                shape = RoundedCornerShape(999.dp),
+                border = BorderStroke(1.2.dp, MonAssistantColors.Terracotta)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.Undo,
+                        contentDescription = null,
+                        tint = MonAssistantColors.TerracottaInk,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = "Revenir",
+                        fontSize = 14.sp,
+                        lineHeight = 18.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1
+                    )
+                }
+            }
+        }
         actions.forEach { action ->
             val isBusy = rewritingAction == action
             val isAnyBusy = rewritingAction != null
-            val isTranslate = action == QuickRewriteAction.TO_PORTUGUESE || action == QuickRewriteAction.TO_FRENCH
+            val chipIcon = when (action) {
+                QuickRewriteAction.SHORTER -> Icons.AutoMirrored.Rounded.ShortText
+                QuickRewriteAction.MORE_POLITE -> Icons.Rounded.ThumbUp
+                QuickRewriteAction.TO_PORTUGUESE, QuickRewriteAction.TO_FRENCH -> Icons.Rounded.Translate
+            }
             Surface(
                 onClick = { if (!isAnyBusy) onSelect(action) },
                 enabled = !isAnyBusy,
@@ -800,19 +841,19 @@ private fun QuickRewriteChipsRow(
                 )
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
                     if (isBusy) {
                         CircularProgressIndicator(
-                            modifier = Modifier.size(16.dp),
+                            modifier = Modifier.size(15.dp),
                             strokeWidth = 2.dp,
                             color = MonAssistantColors.DeepEmerald
                         )
                     } else {
                         Icon(
-                            imageVector = if (isTranslate) Icons.Rounded.Translate else Icons.Rounded.AutoAwesome,
+                            imageVector = chipIcon,
                             contentDescription = null,
                             tint = MonAssistantColors.DeepEmerald,
                             modifier = Modifier.size(16.dp)
@@ -820,9 +861,10 @@ private fun QuickRewriteChipsRow(
                     }
                     Text(
                         text = action.labelFr,
-                        fontSize = 15.sp,
-                        lineHeight = 20.sp,
-                        fontWeight = FontWeight.SemiBold
+                        fontSize = 14.sp,
+                        lineHeight = 18.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1
                     )
                 }
             }

@@ -144,12 +144,19 @@ object KaraokeWordMapper {
     /**
      * Resolves a tapped character index to the exact start offset of the tapped word
      * (for tap-to-read jumping inside KaraokeTextCard).
+     * Tapping the right edge of a word keeps the reader on that word instead of skipping ahead.
      */
     fun findWordStartForTap(text: String, tappedIndex: Int): Int {
         if (text.isEmpty()) return 0
-        val clamped = tappedIndex.coerceIn(0, text.length - 1)
-        val snapped = snapToWordBounds(text, clamped, clamped + 1)
-        return snapped?.start ?: 0
+        val spans = tokenize(text)
+        if (spans.isEmpty()) return 0
+        val clamped = tappedIndex.coerceIn(0, text.length)
+        // Direct hit inside a word [start, end)
+        spans.firstOrNull { clamped in it.start until it.end }?.let { return it.start }
+        // Right edge of a word (Compose getOffsetForPosition returns span.end on right edge)
+        spans.firstOrNull { clamped == it.end }?.let { return it.start }
+        // Otherwise snap to the next word, or the last word if past the end.
+        return (spans.firstOrNull { it.start > clamped } ?: spans.last()).start
     }
 
     /**

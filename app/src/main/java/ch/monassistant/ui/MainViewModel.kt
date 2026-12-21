@@ -74,6 +74,7 @@ data class MainUiState(
     val pinnedTarget: PinnedInsertionTarget? = null,
     val isContextDismissed: Boolean = false,
     val currentDraft: DraftMessage? = null,
+    val previousDraftBeforeRewrite: DraftMessage? = null,
     val rewritingAction: QuickRewriteAction? = null,
     val karaokeState: KaraokeState = KaraokeState(),
     val insertionFeedback: String? = null,
@@ -116,6 +117,8 @@ class MainViewModel(
 
     private var activeLiveSession: LiveAssistantSession? = null
     private var sessionCollectionJob: Job? = null
+    private var rewriteJob: Job? = null
+    private var draftOriginContext: ScreenContextSnapshot? = null
     private var pendingAutoStart: Boolean = false
     private var resumeMicAfterFallbackTts: Boolean = false
     private var wasKaraokeSpeaking: Boolean = false
@@ -601,7 +604,10 @@ class MainViewModel(
 
     private suspend fun onDraftProposed(draft: DraftMessage) {
         // Stop active mic streaming so Karaoke TTS never triggers acoustic echo
+        rewriteJob?.cancel()
+        rewriteJob = null
         stopActiveSessionOnly()
+        draftOriginContext = _uiState.value.activeContext
 
         runCatching { memoryRepository?.saveRecentDraft(draft) }
         val updatedDrafts = listOf(draft) + _uiState.value.recentDrafts.filterNot { it.id == draft.id }
@@ -609,6 +615,8 @@ class MainViewModel(
         _uiState.update {
             it.copy(
                 currentDraft = draft,
+                previousDraftBeforeRewrite = null,
+                rewritingAction = null,
                 recentDrafts = updatedDrafts.take(10),
                 assistantMode = AssistantScreenMode.DRAFT_REVIEW,
                 sessionState = VoiceSessionState.IDLE,
@@ -648,17 +656,24 @@ class MainViewModel(
     }
 
     fun onAppBackgrounded() {
+        rewriteJob?.cancel()
+        rewriteJob = null
         karaokeReader?.stop()
         stopVoiceSession()
+        _uiState.update { it.copy(rewritingAction = null) }
     }
 
     fun startNewMessage() {
+        rewriteJob?.cancel()
+        rewriteJob = null
+        draftOriginContext = null
         karaokeReader?.stop()
         stopVoiceSession()
         sessionEditHints.clear()
         _uiState.update {
             it.copy(
                 currentDraft = null,
+                previousDraftBeforeRewrite = null,
                 rewritingAction = null,
                 assistantMode = AssistantScreenMode.CONVERSATION,
                 sessionState = VoiceSessionState.IDLE,
@@ -706,12 +721,22 @@ class MainViewModel(
     }
 
     fun speakDraftFromCharOffset(charOffset: Int) {
-        val draft = _uiState.value.currentDraft ?: return
+        val stateNow = _uiState.value
+        val draft = stateNow.currentDraft ?: return
+        if (!stateNow.isSoundEnabled) {
+            _uiState.update {
+                it.copy(
+                    insertionFeedback = "Son coupé — touche « Son coupé » en haut pour écouter.",
+                    isFeedbackWarning = false
+                )
+            }
+            return
+        }
         karaokeReader?.speakFrom(
             fullText = buildDraftSpokenText(draft),
             startCharIndex = charOffset.coerceAtLeast(0),
             language = draft.language,
-            rate = _uiState.value.profile.preferredSpeechRate
+            rate = stateNow.profile.preferredSpeechRate
         )
     }
 
@@ -722,16 +747,21 @@ class MainViewModel(
         val hasKey = keyStore?.hasApiKey() == true || _uiState.value.hasSavedApiKey
         val client = expressClient
         if (!hasKey || client == null) {
+            val msg = "Ajoute la clé Gemini dans les réglages pour utiliser cette retouche."
             _uiState.update {
                 it.copy(
-                    insertionFeedback = "Ajoute ta clé API Gemini pour utiliser les retouches rapides.",
+                    insertionFeedback = msg,
                     isFeedbackWarning = true
                 )
+            }
+            if (_uiState.value.isSoundEnabled) {
+                karaokeReader?.speak(msg, DraftLanguage.FRENCH, _uiState.value.profile.preferredSpeechRate)
             }
             return
         }
 
         karaokeReader?.stop()
+        rewriteJob?.cancel()
         sessionEditHints.add(action.labelFr)
         _uiState.update {
             it.copy(
@@ -741,7 +771,8 @@ class MainViewModel(
             )
         }
 
-        viewModelScope.launch {
+        val sourceDraftId = draft.id
+        rewriteJob = viewModelScope.launch {
             val stateNow = _uiState.value
             val result = runCatching {
                 client.rewriteDraft(
@@ -752,20 +783,35 @@ class MainViewModel(
                 )
             }.getOrElse { Result.failure(it) }
 
+            // Guard against stale results if Dad started a new message or left draft review.
+            val latest = _uiState.value
+            if (latest.assistantMode != AssistantScreenMode.DRAFT_REVIEW ||
+                latest.currentDraft?.id != sourceDraftId
+            ) {
+                _uiState.update { it.copy(rewritingAction = null) }
+                return@launch
+            }
+
             result.fold(
                 onSuccess = { rewritten ->
-                    val isDemo = draft.id == DEMO_DRAFT.id
+                    val isDemo = isDemoDraft(draft) || isDemoDraft(rewritten)
+                    val safeRewritten = if (isDemo && !rewritten.id.startsWith("demo-")) {
+                        rewritten.copy(id = "demo-${rewritten.id}")
+                    } else {
+                        rewritten
+                    }
                     if (!isDemo) {
-                        runCatching { memoryRepository?.saveRecentDraft(rewritten) }
+                        runCatching { memoryRepository?.saveRecentDraft(safeRewritten) }
                     }
                     val updatedDrafts = if (isDemo) {
                         _uiState.value.recentDrafts
                     } else {
-                        (listOf(rewritten) + _uiState.value.recentDrafts.filterNot { it.id == rewritten.id }).take(10)
+                        (listOf(safeRewritten) + _uiState.value.recentDrafts.filterNot { it.id == safeRewritten.id }).take(10)
                     }
                     _uiState.update {
                         it.copy(
-                            currentDraft = rewritten,
+                            currentDraft = safeRewritten,
+                            previousDraftBeforeRewrite = draft,
                             recentDrafts = updatedDrafts,
                             rewritingAction = null,
                             insertionFeedback = null,
@@ -774,21 +820,52 @@ class MainViewModel(
                     }
                     if (_uiState.value.isSoundEnabled) {
                         karaokeReader?.speak(
-                            text = buildDraftSpokenText(rewritten),
-                            language = rewritten.language,
+                            text = buildDraftSpokenText(safeRewritten),
+                            language = safeRewritten.language,
                             rate = _uiState.value.profile.preferredSpeechRate
                         )
                     }
                 },
-                onFailure = { error ->
+                onFailure = {
+                    val friendlyError = "Je n'ai pas pu modifier le message, ton texte est intact."
                     _uiState.update {
                         it.copy(
                             rewritingAction = null,
-                            insertionFeedback = error.message ?: "Impossible de modifier le message pour le moment.",
+                            insertionFeedback = friendlyError,
                             isFeedbackWarning = true
                         )
                     }
+                    if (_uiState.value.isSoundEnabled) {
+                        karaokeReader?.speak(
+                            text = friendlyError,
+                            language = DraftLanguage.FRENCH,
+                            rate = _uiState.value.profile.preferredSpeechRate
+                        )
+                    }
                 }
+            )
+        }
+    }
+
+    fun undoQuickRewrite() {
+        val previous = _uiState.value.previousDraftBeforeRewrite ?: return
+        rewriteJob?.cancel()
+        rewriteJob = null
+        karaokeReader?.stop()
+        _uiState.update {
+            it.copy(
+                currentDraft = previous,
+                previousDraftBeforeRewrite = null,
+                rewritingAction = null,
+                insertionFeedback = "Message précédent restauré.",
+                isFeedbackWarning = false
+            )
+        }
+        if (_uiState.value.isSoundEnabled) {
+            karaokeReader?.speak(
+                text = buildDraftSpokenText(previous),
+                language = previous.language,
+                rate = _uiState.value.profile.preferredSpeechRate
             )
         }
     }
@@ -799,14 +876,19 @@ class MainViewModel(
     }
 
     private fun triggerAutoLearning(draft: DraftMessage) {
-        if (draft.id == DEMO_DRAFT.id) return
+        if (isDemoDraft(draft)) return
         val stateNow = _uiState.value
+        val contextForDraft = draftOriginContext ?: ScreenContextSnapshot(kind = AppContextKind.STANDALONE)
         autoLearner?.learnInBackground(
             validatedDraft = draft,
-            context = stateNow.activeContext,
+            context = contextForDraft,
             profile = stateNow.profile,
             editHints = sessionEditHints.toList()
         )
+    }
+
+    private fun isDemoDraft(draft: DraftMessage): Boolean {
+        return draft.id == DEMO_DRAFT.id || draft.id.startsWith("demo-")
     }
 
     fun checkForAppUpdate(currentVersionName: String = BuildConfig.VERSION_NAME) {
@@ -927,21 +1009,27 @@ class MainViewModel(
     }
 
     fun openRecentDraft(draft: DraftMessage) {
+        draftOriginContext = null
         showDraftForReview(draft)
     }
 
     /** Aperçu de la relecture Karaoké : marche sans clé API et n'entre pas dans l'historique. */
     fun loadDemoDraft() {
+        draftOriginContext = null
         _uiState.update { it.copy(showHiddenSettings = false) }
         showDraftForReview(DEMO_DRAFT)
     }
 
     private fun showDraftForReview(draft: DraftMessage) {
+        rewriteJob?.cancel()
+        rewriteJob = null
         stopVoiceSession()
         karaokeReader?.stop()
         _uiState.update {
             it.copy(
                 currentDraft = draft,
+                previousDraftBeforeRewrite = null,
+                rewritingAction = null,
                 assistantMode = AssistantScreenMode.DRAFT_REVIEW,
                 showRecentDrafts = false,
                 insertionFeedback = null

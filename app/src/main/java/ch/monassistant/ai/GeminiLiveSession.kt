@@ -85,6 +85,7 @@ class GeminiLiveSession(
     private val fallbackMode = AtomicBoolean(false)
     private val paused = AtomicBoolean(false)
     private val liveModelHealAttempted = AtomicBoolean(false)
+    private val liveModelHealInProgress = AtomicBoolean(false)
 
     private val restClient: OkHttpClient by lazy {
         httpClient.newBuilder()
@@ -158,6 +159,7 @@ class GeminiLiveSession(
         fallbackMode.set(false)
         paused.set(false)
         liveModelHealAttempted.set(false)
+        liveModelHealInProgress.set(false)
         pendingTextTurns.clear()
         clearTranscriptBuffers()
         resetFallbackState()
@@ -322,23 +324,32 @@ class GeminiLiveSession(
         diagnosticReason: String,
         fallbackMessage: String
     ) {
+        if (liveModelHealInProgress.get()) {
+            // A self-heal reconnect is already in flight (e.g. triggered by onClosing just before onClosed).
+            return
+        }
         val healer = modelSelfHealer
         if (!setupCompleted.get() &&
             healer != null &&
             SelfHealingModelResolver.isRecoverableModelError(diagnosticReason) &&
             liveModelHealAttempted.compareAndSet(false, true)
         ) {
+            liveModelHealInProgress.set(true)
             scope.launch {
-                val healed = runCatching { healer.healAfterModelError(diagnosticReason) }.getOrDefault(false)
-                if (healed && active.get() && !fallbackMode.get() && this@GeminiLiveSession.webSocket === failedSocket) {
-                    currentModelConfig = keyStore.getModelConfig()
-                    val wsRequest = Request.Builder()
-                        .url(LIVE_WS_ENDPOINT)
-                        .header("x-goog-api-key", currentApiKey)
-                        .build()
-                    this@GeminiLiveSession.webSocket = httpClient.newWebSocket(wsRequest, createWebSocketListener(scope))
-                } else {
-                    activateFallback(fallbackMessage)
+                try {
+                    val healed = runCatching { healer.healAfterModelError(diagnosticReason) }.getOrDefault(false)
+                    if (healed && active.get() && !fallbackMode.get() && this@GeminiLiveSession.webSocket === failedSocket) {
+                        currentModelConfig = keyStore.getModelConfig()
+                        val wsRequest = Request.Builder()
+                            .url(LIVE_WS_ENDPOINT)
+                            .header("x-goog-api-key", currentApiKey)
+                            .build()
+                        this@GeminiLiveSession.webSocket = httpClient.newWebSocket(wsRequest, createWebSocketListener(scope))
+                    } else {
+                        activateFallback(fallbackMessage)
+                    }
+                } finally {
+                    liveModelHealInProgress.set(false)
                 }
             }
             return
@@ -540,7 +551,10 @@ class GeminiLiveSession(
         val label = args.stringArg("label").trim()
         val value = args.stringArg("value").trim()
 
-        if (label.isBlank() || value.isBlank()) {
+        if (label.isBlank() || value.isBlank() ||
+            AutoLearningEngine.isSensitiveMemoryText(label) ||
+            AutoLearningEngine.isSensitiveMemoryText(value)
+        ) {
             return buildJsonObject {
                 put("status", "ignored")
             }
@@ -552,7 +566,8 @@ class GeminiLiveSession(
             id = UUID.randomUUID().toString(),
             category = category,
             label = label,
-            value = value
+            value = value,
+            isAutoLearned = true
         )
         runCatching { memoryRepository.upsertMemory(entry) }
 
@@ -687,9 +702,9 @@ class GeminiLiveSession(
     }
 
     private suspend fun runFallbackGenerateContentTurn(userContent: JsonObject) {
-        val modelId = currentModelConfig.fastModel.trim().removePrefix("models/")
+        var modelId = currentModelConfig.fastModel.trim().removePrefix("models/")
             .ifBlank { GeminiModelConfig.DEFAULT_FAST_MODEL }
-        val url = "https://generativelanguage.googleapis.com/v1beta/models/$modelId:generateContent"
+        var url = "https://generativelanguage.googleapis.com/v1beta/models/$modelId:generateContent"
         val systemPrompt = PromptBuilder.buildFallbackConversationPrompt(
             context = currentContext,
             profile = currentProfile,
@@ -702,13 +717,14 @@ class GeminiLiveSession(
         }
 
         var includeGoogleSearch = true
+        var restHealAttempted = false
         repeat(3) {
             if (!active.get()) return
             val contentsSnapshot = synchronized(fallbackLock) {
                 buildJsonArray { fallbackHistory.forEach { add(it) } }
             }
 
-            val responseJson = executeFallbackRestCall(
+            var responseJson = executeFallbackRestCall(
                 url = url,
                 systemPrompt = systemPrompt,
                 contentsSnapshot = contentsSnapshot,
@@ -726,6 +742,31 @@ class GeminiLiveSession(
                     )
                 } else {
                     result
+                }
+            }
+
+            // Self-heal REST fallback model automatically if Google deprecates or renames fastModel.
+            if (!responseJson.isSuccess &&
+                !responseJson.networkError &&
+                !restHealAttempted &&
+                (responseJson.httpCode == 404 || responseJson.httpCode == 400) &&
+                modelSelfHealer != null
+            ) {
+                restHealAttempted = true
+                val healed = runCatching {
+                    modelSelfHealer?.healAfterModelError("${responseJson.httpCode} ${responseJson.body}") ?: false
+                }.getOrDefault(false)
+                if (healed) {
+                    currentModelConfig = keyStore.getModelConfig()
+                    modelId = currentModelConfig.fastModel.trim().removePrefix("models/")
+                        .ifBlank { GeminiModelConfig.DEFAULT_FAST_MODEL }
+                    url = "https://generativelanguage.googleapis.com/v1beta/models/$modelId:generateContent"
+                    responseJson = executeFallbackRestCall(
+                        url = url,
+                        systemPrompt = systemPrompt,
+                        contentsSnapshot = contentsSnapshot,
+                        includeGoogleSearch = includeGoogleSearch
+                    )
                 }
             }
 

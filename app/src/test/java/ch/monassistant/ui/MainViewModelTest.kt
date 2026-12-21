@@ -476,10 +476,17 @@ class MainViewModelTest {
 
         assertEquals(1, karaokeReader.speakFromCalls.size)
         assertEquals(24, karaokeReader.speakFromCalls.single().startCharIndex)
+
+        // M8: When sound is muted, tapping a word never speaks aloud in public!
+        vm.setSoundEnabled(false)
+        karaokeReader.speakFromCalls.clear()
+        vm.speakDraftFromCharOffset(10)
+        advanceUntilIdle()
+        assertEquals(0, karaokeReader.speakFromCalls.size)
     }
 
     @Test
-    fun `quickRewriteDraft updates current draft and auto-reads when sound is on`() = runTest {
+    fun `quickRewriteDraft is reversible via undoQuickRewrite and keeps demo out of history and learning`() = runTest {
         memoryRepo.seedProfile(
             UserProfile(enzoSetupCompleted = true, dadOnboardingCompleted = true)
         )
@@ -488,6 +495,7 @@ class MainViewModelTest {
 
         vm.loadDemoDraft()
         advanceUntilIdle()
+        val originalBody = vm.uiState.value.currentDraft!!.body
         karaokeReader.speakCalls.clear()
 
         expressClient.nextRewriteResult = Result.success(
@@ -504,7 +512,44 @@ class MainViewModelTest {
 
         assertEquals(null, vm.uiState.value.rewritingAction)
         assertEquals(DraftLanguage.PORTUGUESE, vm.uiState.value.currentDraft?.language)
+        assertTrue(vm.uiState.value.currentDraft!!.id.startsWith("demo-"))
+        assertTrue(vm.uiState.value.recentDrafts.isEmpty())
         assertEquals(1, karaokeReader.speakCalls.size)
+
+        // Copying rewritten demo never pollutes AutoLearner
+        vm.onDraftUsedByCopyOrShare()
+        assertEquals(0, autoLearner.calls)
+
+        // V2+ #1: 1-tap undo restores original draft and reads it back
+        karaokeReader.speakCalls.clear()
+        vm.undoQuickRewrite()
+        advanceUntilIdle()
+        assertEquals(originalBody, vm.uiState.value.currentDraft?.body)
+        assertEquals(null, vm.uiState.value.previousDraftBeforeRewrite)
+        assertEquals(1, karaokeReader.speakCalls.size)
+    }
+
+    @Test
+    fun `failed quickRewrite keeps original draft intact and speaks friendly error aloud`() = runTest {
+        memoryRepo.seedProfile(
+            UserProfile(enzoSetupCompleted = true, dadOnboardingCompleted = true)
+        )
+        val vm = createViewModel()
+        advanceUntilIdle()
+
+        vm.loadDemoDraft()
+        advanceUntilIdle()
+        val originalBody = vm.uiState.value.currentDraft!!.body
+        karaokeReader.speakCalls.clear()
+
+        expressClient.nextRewriteResult = Result.failure(IllegalStateException("400 bad"))
+        vm.quickRewriteDraft(QuickRewriteAction.SHORTER)
+        advanceUntilIdle()
+
+        assertEquals(originalBody, vm.uiState.value.currentDraft?.body)
+        assertTrue(vm.uiState.value.isFeedbackWarning)
+        assertEquals(1, karaokeReader.speakCalls.size)
+        assertTrue(karaokeReader.speakCalls.single().text.contains("intact"))
     }
 
     @Test

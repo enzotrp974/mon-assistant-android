@@ -109,6 +109,7 @@ class MainActivity : ComponentActivity() {
                             onToggleKaraokePlayback = viewModel::toggleKaraokePlayback,
                             onSpeakDraftFromOffset = viewModel::speakDraftFromCharOffset,
                             onQuickRewrite = viewModel::quickRewriteDraft,
+                            onUndoQuickRewrite = viewModel::undoQuickRewrite,
                             onDraftUsed = viewModel::onDraftUsedByCopyOrShare,
                             onInsertDraft = { handleInsertCurrentDraft() },
                             onModifyDraftByVoice = viewModel::modifyDraftByVoice,

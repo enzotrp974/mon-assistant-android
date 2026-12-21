@@ -70,4 +70,40 @@ class AutoLearningEngineTest {
         assertTrue(parsed[0].isAutoLearned)
         assertEquals(MemoryCategory.HABIT, parsed[1].category)
     }
+
+    @Test
+    fun `rejects false signatures, salutations-as-informal, inbox chrome, and IBAN or OTP secrets`() {
+        // B2: sentence after "Merci beaucoup" must never become a signature or first name
+        val falseSig = AutoLearningEngine.inferSignatureFromBody(
+            "Merci beaucoup pour votre aide.\nJe passe mardi."
+        )
+        assertEquals("", falseSig)
+
+        // "Meilleures salutations" must not trigger informal "salut"
+        assertEquals(
+            "vouvoiement professionnel",
+            AutoLearningEngine.inferToneLabel("Meilleures salutations")
+        )
+
+        // Gmail inbox header must never become a learned contact
+        val gmailInbox = ScreenContextSnapshot(
+            packageName = "com.google.android.gm",
+            appLabel = "Gmail",
+            kind = AppContextKind.EMAIL_REPLY,
+            currentScreenText = "Boîte de réception\nRégie Naef"
+        )
+        assertEquals("", AutoLearningEngine.inferRecipientLabel(gmailInbox))
+
+        // Sensitive IBAN & 2FA code must be stripped locally before memory storage
+        val sensitiveJson = """
+            [
+              {"category": "OTHER", "label": "Compte banque", "value": "CH93 0076 2011 6238 5295 7"},
+              {"category": "OTHER", "label": "Code accès", "value": "Votre code est 482 910"},
+              {"category": "BUILDING", "label": "Chantier Carouge", "value": "Rue Ancienne 42, Carouge"}
+            ]
+        """.trimIndent()
+        val parsed = AutoLearningEngine.parseExtractedMemoriesJson(sensitiveJson)
+        assertEquals(1, parsed.size)
+        assertEquals("Chantier Carouge", parsed.single().label)
+    }
 }

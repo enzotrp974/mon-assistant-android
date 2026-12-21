@@ -82,7 +82,8 @@ fun DadOnboardingScreen(
                 VoiceOrb(
                     sessionState = if (isReadingWelcome) VoiceSessionState.SPEAKING else VoiceSessionState.IDLE,
                     audioLevel = 0f,
-                    coreSize = 76.dp
+                    coreSize = 76.dp,
+                    onClick = { onToggleWelcomePlayback(DAD_WELCOME_MESSAGE) }
                 )
 
                 Text(

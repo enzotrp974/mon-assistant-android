@@ -18,7 +18,7 @@ Application Android vocale pensée pour aider un proche qui ne sait pas écrire 
 
 - **Zéro secret dans ce dépôt** : aucune clé API n'est stockée dans le code source. La clé Gemini est saisie dans l'app et chiffrée localement via Android Keystore (`EncryptedSharedPreferences`).
 - **Écrans sensibles ignorés** : les applications bancaires, gestionnaires de mots de passe et champs mot de passe désactivent automatiquement la bulle et la lecture de contexte.
-- **Contacts et mémoire 100 % locaux** : le répertoire n'est jamais envoyé en bloc ; seule une recherche ciblée locale répond à une demande précise.
+- **Contacts et mémoire maîtrisés** : le répertoire n'est jamais envoyé en bloc (seule une recherche ciblée locale répond à une demande précise). La mémoire est stockée sur l'appareil ; seuls les rappels utiles sont envoyés à Gemini pendant la rédaction, et les codes 2FA, mots de passe et IBAN sont filtrés localement.
 
 ## Compiler l'APK
 

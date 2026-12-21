@@ -1,5 +1,6 @@
 package ch.monassistant.ai
 
+import ch.monassistant.accessibility.NotificationFilter
 import ch.monassistant.core.contracts.AutoLearner
 import ch.monassistant.core.contracts.MemoryRepository
 import ch.monassistant.core.contracts.SecureKeyStore
@@ -173,18 +174,45 @@ class AutoLearningEngine(
             "avec mes meilleures salutations",
             "bien cordialement",
             "salutations distinguées",
-            "bonne journée",
-            "merci beaucoup",
             "um abraço",
             "cumprimentos"
         )
 
+        private val notANameFirstWords = setOf(
+            "je", "tu", "il", "elle", "on", "nous", "vous", "ils", "elles",
+            "le", "la", "les", "un", "une", "des", "merci", "bonjour", "bonsoir",
+            "oui", "non", "ok", "voici", "voilà", "pour", "avec", "sans", "dans",
+            "demain", "mardi", "lundi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche",
+            "eu", "ele", "ela", "nós", "obrigado", "obrigada", "olá"
+        )
+
+        private val formalRegex = Regex("""(?<![\p{L}\p{Nd}])(vous|votre|vos|madame|monsieur|cordialement|salutations)(?![\p{L}\p{Nd}])""")
+        private val informalRegex = Regex("""(?<![\p{L}\p{Nd}])(tu|ton|ta|tes|salut|coucou|olá|abraço|beijinho)(?![\p{L}\p{Nd}])""")
+        private val ibanRegex = Regex("""(?<![A-Za-z0-9])[A-Z]{2}\d{2}[A-Z0-9\s]{10,30}(?![A-Za-z0-9])""")
+        private val sensitiveMemoryKeywords = Regex(
+            """(?<![\p{L}\p{Nd}])(iban|mot de passe|password|pin|code secret|cvv|carte bancaire|twint|avs)(?![\p{L}\p{Nd}])""",
+            RegexOption.IGNORE_CASE
+        )
+
+        private val uiChromeBlocklist = setOf(
+            "retour", "back", "nouveau message", "message", "messages", "écrire un message",
+            "rechercher", "objet", "envoyer", "en ligne", "online", "boîte de réception",
+            "boite de reception", "inbox", "discussions", "chats", "accueil", "appels",
+            "contacts", "favoris", "aujourd'hui", "hier", "brouillons", "envoyés",
+            "whatsapp", "gmail", "e-mail", "email", "sms"
+        )
+
+        fun isSensitiveMemoryText(text: String): Boolean {
+            if (text.isBlank()) return false
+            return NotificationFilter.shouldIgnoreNotification("ch.monassistant.memory", "", text) ||
+                ibanRegex.containsMatchIn(text.uppercase()) ||
+                sensitiveMemoryKeywords.containsMatchIn(text)
+        }
+
         fun inferToneLabel(body: String): String {
             val lower = body.lowercase()
-            val formalMarkers = listOf("vous", "votre", "vos", "madame", "monsieur", "cordialement", "salutations")
-            val informalMarkers = listOf(" tu ", " ton ", " ta ", " tes ", "salut", "coucou", "olá", "abraço", "beijinho")
-            val formalScore = formalMarkers.count { lower.contains(it) }
-            val informalScore = informalMarkers.count { lower.contains(it) }
+            val formalScore = formalRegex.findAll(lower).count()
+            val informalScore = informalRegex.findAll(lower).count()
             return when {
                 formalScore > informalScore -> "vouvoiement professionnel"
                 informalScore > formalScore -> "tutoiement amical"
@@ -196,36 +224,50 @@ class AutoLearningEngine(
             val lines = body.lines().map { it.trim() }.filter { it.isNotBlank() }
             if (lines.size < 2) return ""
             val lastTwo = lines.takeLast(2)
-            val prevLower = lastTwo[0].lowercase()
-            if (closingPrefixes.any { prevLower.startsWith(it) } && lastTwo[1].length in 2..36) {
-                return "${lastTwo[0]}\n${lastTwo[1]}"
+            val closingLine = lastTwo[0].trimEnd(',', '.', ' ')
+            val prevLower = closingLine.lowercase()
+            val nameLine = lastTwo[1]
+            if (closingPrefixes.none { prevLower == it }) return ""
+            if (!isPlausiblePersonName(nameLine)) return ""
+            return "${lastTwo[0]}\n$nameLine"
+        }
+
+        private fun isPlausiblePersonName(candidate: String): Boolean {
+            val trimmed = candidate.trim()
+            if (trimmed.length !in 2..32) return false
+            if (trimmed.endsWith('.') || trimmed.endsWith('!') || trimmed.endsWith('?')) return false
+            val words = trimmed.split(Regex("\\s+")).filter { it.isNotBlank() }
+            if (words.size !in 1..3) return false
+            if (words.first().lowercase() in notANameFirstWords) return false
+            return words.all { w ->
+                w.length in 2..20 &&
+                    w.first().isUpperCase() &&
+                    w.all { ch -> ch.isLetter() || ch == '-' || ch == '\'' }
             }
-            return ""
         }
 
         fun inferFirstNameFromSignature(signature: String): String {
             val lastLine = signature.lines().lastOrNull()?.trim().orEmpty()
-            val token = lastLine.split(' ').firstOrNull().orEmpty()
-            return if (token.length in 2..20 && token.all { it.isLetter() || it == '-' }) token else ""
+            if (!isPlausiblePersonName(lastLine)) return ""
+            return lastLine.split(Regex("\\s+")).firstOrNull().orEmpty()
         }
 
         fun inferRecipientLabel(context: ScreenContextSnapshot): String {
-            if (context.kind == AppContextKind.STANDALONE ||
-                context.kind == AppContextKind.SEARCH_BAR ||
-                context.isSensitive
+            // Only infer a chat contact name on direct messaging screens (WhatsApp / SMS),
+            // never from generic inbox headers or webmail chrome.
+            if (context.isSensitive ||
+                (context.kind != AppContextKind.WHATSAPP && context.kind != AppContextKind.SMS)
             ) {
                 return ""
             }
             val candidate = context.currentScreenText.lineSequence()
                 .map { it.trim() }
                 .firstOrNull { line ->
-                    line.length in 3..42 &&
+                    line.length in 3..32 &&
                         !line.contains("@") &&
                         line.none { it.isDigit() } &&
-                        line.lowercase() !in setOf(
-                            "retour", "back", "nouveau message", "message", "écrire un message",
-                            "rechercher", "objet", "envoyer", "en ligne", "online"
-                        )
+                        line.lowercase() !in uiChromeBlocklist &&
+                        isPlausiblePersonName(line)
                 }
             return candidate.orEmpty()
         }
@@ -252,6 +294,9 @@ class AutoLearningEngine(
                 val label = (obj["label"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim().orEmpty()
                 val value = (obj["value"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim().orEmpty()
                 if (label.length < 2 || value.length < 2 || label.length > 80 || value.length > 220) {
+                    return@mapNotNull null
+                }
+                if (isSensitiveMemoryText(label) || isSensitiveMemoryText(value)) {
                     return@mapNotNull null
                 }
                 val category = runCatching { MemoryCategory.valueOf(catRaw.trim().uppercase()) }

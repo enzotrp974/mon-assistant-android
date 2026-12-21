@@ -34,7 +34,10 @@ class SelfHealingModelResolver(
     private val healMutex = Mutex()
 
     @Volatile
-    private var lastErrorHealAttemptMs: Long = 0L
+    private var lastSuccessfulHealMs: Long = 0L
+
+    @Volatile
+    private var lastFailedHealMs: Long = 0L
 
     override suspend fun refreshIfStale(): Boolean {
         val apiKey = keyStore.getApiKey().trim()
@@ -63,11 +66,29 @@ class SelfHealingModelResolver(
 
         return healMutex.withLock {
             val now = clockMs()
-            if (now - lastErrorHealAttemptMs < ERROR_HEAL_COOLDOWN_MS) {
+            // If another concurrent request just healed the models in the last 30s,
+            // tell this caller to retry immediately with the newly saved models.
+            if (lastSuccessfulHealMs > 0L && (now - lastSuccessfulHealMs) in 0 until RECENT_HEAL_SHARE_WINDOW_MS) {
+                return@withLock true
+            }
+            // Short backoff after a transient discovery failure so a brief network drop
+            // never locks out self-healing for 5 minutes.
+            if (lastFailedHealMs > 0L && (now - lastFailedHealMs) in 0 until FAILED_HEAL_BACKOFF_MS) {
                 return@withLock false
             }
-            lastErrorHealAttemptMs = now
-            discoverAndSaveModels(apiKey)
+            // After a full successful heal, avoid hammering /models repeatedly on unrelated 400s.
+            if (lastSuccessfulHealMs > 0L && (now - lastSuccessfulHealMs) in RECENT_HEAL_SHARE_WINDOW_MS until ERROR_HEAL_COOLDOWN_MS) {
+                return@withLock false
+            }
+
+            val changed = discoverAndSaveModels(apiKey)
+            if (changed) {
+                lastSuccessfulHealMs = clockMs()
+                lastFailedHealMs = 0L
+            } else {
+                lastFailedHealMs = clockMs()
+            }
+            changed
         }
     }
 
@@ -122,6 +143,8 @@ class SelfHealingModelResolver(
     companion object {
         const val MODEL_REFRESH_INTERVAL_MS = 7L * 24L * 60L * 60L * 1000L
         const val ERROR_HEAL_COOLDOWN_MS = 5L * 60L * 1000L
+        const val RECENT_HEAL_SHARE_WINDOW_MS = 30_000L
+        const val FAILED_HEAL_BACKOFF_MS = 15_000L
         private const val GITHUB_LATEST_RELEASE_URL =
             "https://api.github.com/repos/enzotrp974/mon-assistant-android/releases/latest"
 

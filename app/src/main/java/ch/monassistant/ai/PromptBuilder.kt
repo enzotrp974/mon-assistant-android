@@ -179,16 +179,43 @@ object PromptBuilder {
         }
 
         if (memories.isNotEmpty()) {
-            appendLine()
-            appendLine("[MÉMOIRE LOCALE VÉRIFIÉE]")
-            memories.take(30).forEach { entry ->
-                appendLine("- [${entry.category.labelFr}] ${entry.label.trim()} : ${entry.value.trim()}")
+            val verified = memories.filter { !it.isAutoLearned }.take(20)
+            val learned = memories.filter { it.isAutoLearned }.take(15)
+            if (verified.isNotEmpty()) {
+                appendLine()
+                appendLine("[MÉMOIRE LOCALE VÉRIFIÉE]")
+                verified.forEach { entry ->
+                    appendLine("- [${entry.category.labelFr}] ${entry.label.trim()} : ${entry.value.trim()}")
+                }
+            }
+            if (learned.isNotEmpty()) {
+                appendLine()
+                appendLine("[PRÉFÉRENCES OBSERVÉES (indices utiles, jamais prioritaires sur la demande actuelle)]")
+                learned.forEach { entry ->
+                    appendLine("- [${entry.category.labelFr}] ${entry.label.trim()} : ${entry.value.trim()}")
+                }
             }
         }
     }
 
     private fun StringBuilder.appendAmbientContext(context: ScreenContextSnapshot) {
-        if (context.isSensitive || context.kind == AppContextKind.STANDALONE) return
+        if (context.isSensitive) return
+
+        // Even in STANDALONE mode, "Modifier à la voix" passes existingDraft / existingSubject
+        // so Gemini always sees the exact message the user wants to modify!
+        if (context.kind == AppContextKind.STANDALONE) {
+            if (context.existingDraft.isBlank() && context.existingSubject.isBlank()) return
+            appendLine()
+            appendLine("[BROUILLON ACTUEL À MODIFIER]")
+            if (context.existingSubject.isNotBlank()) {
+                appendLine("- Objet actuel : ${context.existingSubject.trim().take(200)}")
+            }
+            if (context.existingDraft.isNotBlank()) {
+                appendLine("- Texte actuel :")
+                appendLine(context.existingDraft.trim().take(12_000))
+            }
+            return
+        }
 
         val hasAnyDetail = context.appLabel.isNotBlank() ||
             context.packageName.isNotBlank() ||

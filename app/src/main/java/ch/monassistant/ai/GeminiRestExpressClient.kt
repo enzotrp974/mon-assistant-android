@@ -276,23 +276,29 @@ class GeminiRestExpressClient(
                 .removeSuffix("```")
                 .trim()
             val obj = runCatching { json.parseToJsonElement(cleaned).jsonObject }.getOrNull()
-            val newBody = (obj?.get("body") as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()
+                ?: throw IOException("Réponse de reformulation invalide.")
+            val newBody = (obj["body"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()
                 ?.takeIf { it.isNotBlank() }
-                ?: cleanExpressOutput(rawText).ifBlank { original.body }
-            val newSubjectRaw = (obj?.get("subject") as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()
+                ?: throw IOException("Message reformulé vide.")
+            val newSubjectRaw = (obj["subject"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()
             val newSubject = when {
                 !newSubjectRaw.isNullOrBlank() -> newSubjectRaw
                 !original.subject.isNullOrBlank() -> original.subject
                 else -> null
             }
-            val langRaw = (obj?.get("language") as? JsonPrimitive)?.takeIf { it.isString }?.content
+            val langRaw = (obj["language"] as? JsonPrimitive)?.takeIf { it.isString }?.content
             val newLanguage = when (action) {
                 QuickRewriteAction.TO_PORTUGUESE -> DraftLanguage.PORTUGUESE
                 QuickRewriteAction.TO_FRENCH -> DraftLanguage.FRENCH
                 else -> if (!langRaw.isNullOrBlank()) DraftLanguage.fromCode(langRaw) else original.language
             }
+            val newId = if (original.id.startsWith("demo-")) {
+                "demo-${UUID.randomUUID()}"
+            } else {
+                UUID.randomUUID().toString()
+            }
             return original.copy(
-                id = UUID.randomUUID().toString(),
+                id = newId,
                 subject = newSubject,
                 body = newBody,
                 language = newLanguage,

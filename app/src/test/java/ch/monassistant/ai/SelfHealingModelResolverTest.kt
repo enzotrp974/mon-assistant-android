@@ -79,7 +79,12 @@ class SelfHealingModelResolverTest {
         assertEquals(1, validator.calls)
         assertEquals("models/gemini-live-next", store.getModelConfig().liveModel)
 
-        // Within cooldown -> ignored
+        // Concurrent caller within 30s shares the freshly healed models immediately (returns true, 0 extra HTTP calls)
+        now += 5_000L
+        assertTrue(resolver.healAfterModelError("404 model not found"))
+        assertEquals(1, validator.calls)
+
+        // Within cooldown (after 30s window) -> ignored
         now += 60_000L
         assertFalse(resolver.healAfterModelError("404 model not found"))
         assertEquals(1, validator.calls)
@@ -95,6 +100,37 @@ class SelfHealingModelResolverTest {
         assertTrue(resolver.healAfterModelError("404 model not found"))
         assertEquals(2, validator.calls)
         assertEquals("models/gemini-live-next-2", store.getModelConfig().liveModel)
+    }
+
+    @Test
+    fun `transient failed heal retries after 15s backoff instead of 5 minute lockout`() = runTest {
+        var now = 50_000_000L
+        val store = InMemoryKeyStore(
+            apiKey = "AIzaTest",
+            config = GeminiModelConfig(liveModel = "models/dead", fastModel = "old-fast")
+        )
+        val validator = CountingValidator(ApiKeyValidationResult(isValid = false, message = "Network error"))
+        val resolver = SelfHealingModelResolver(store, validator, clockMs = { now })
+
+        assertFalse(resolver.healAfterModelError("404 model not found"))
+        assertEquals(1, validator.calls)
+
+        // Still within 15s backoff
+        now += 5_000L
+        assertFalse(resolver.healAfterModelError("404 model not found"))
+        assertEquals(1, validator.calls)
+
+        // After 15s network is back -> succeeds immediately without waiting 5 minutes!
+        now += SelfHealingModelResolver.FAILED_HEAL_BACKOFF_MS
+        validator.nextResult = ApiKeyValidationResult(
+            isValid = true,
+            detectedLiveModel = "models/fresh",
+            detectedFastModel = "gemini-2.5-flash",
+            message = "OK"
+        )
+        assertTrue(resolver.healAfterModelError("404 model not found"))
+        assertEquals(2, validator.calls)
+        assertEquals("models/fresh", store.getModelConfig().liveModel)
     }
 
     @Test

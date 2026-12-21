@@ -191,7 +191,7 @@ class KaraokeWordMapperTest {
         // "Bonjour" = 0..7, "l'immeuble" = 8..18, "Henry-Moussard" = 19..33
         assertEquals(0, KaraokeWordMapper.findWordStartForTap(text, 3))
         assertEquals(8, KaraokeWordMapper.findWordStartForTap(text, 12))
-        assertEquals(19, KaraokeWordMapper.findWordStartForTap(text, 18)) // space -> next word
+        assertEquals(8, KaraokeWordMapper.findWordStartForTap(text, 18)) // right edge of word stays on tapped word
         assertEquals(19, KaraokeWordMapper.findWordStartForTap(text, 25))
         assertEquals(0, KaraokeWordMapper.findWordStartForTap("", 0))
     }
