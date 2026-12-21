@@ -19,31 +19,22 @@ object InsertionGuard {
         currentFieldText: String,
         currentWindowFingerprint: String
     ): Boolean {
-        if (pinned == null) return true
-        if (pinned.packageName.isBlank()) return false
-        if (pinned.packageName != currentPackage) return false
+        if (pinned == null) return false
+        if (pinned.packageName.isBlank() || pinned.packageName != currentPackage) return false
 
-        // If the pinned field had an explicit resource ID and current focused field has a different one, reject.
-        if (pinned.fieldViewId.isNotBlank() &&
-            currentFieldViewId.isNotBlank() &&
-            pinned.fieldViewId != currentFieldViewId
-        ) {
+        // If the pinned field had an explicit resource ID, the target field must still match it.
+        if (pinned.fieldViewId.isNotBlank() && currentFieldViewId != pinned.fieldViewId) {
             return false
         }
 
-        // If a conversation header / window fingerprint was captured and changed (e.g. switched WhatsApp chat), reject.
-        if (pinned.windowFingerprint.isNotBlank() &&
-            currentWindowFingerprint.isNotBlank() &&
-            pinned.windowFingerprint != currentWindowFingerprint
-        ) {
+        // If a conversation header / window fingerprint was captured, it must still match (even if now blank).
+        if (pinned.windowFingerprint.isNotBlank() && currentWindowFingerprint != pinned.windowFingerprint) {
             return false
         }
 
-        // If user manually typed something completely different into the field while waiting, do not overwrite silently.
-        if (pinned.initialDraftText.isNotBlank() &&
-            currentFieldText.isNotBlank() &&
-            currentFieldText != pinned.initialDraftText
-        ) {
+        // If the user typed or modified text in the field while waiting (including from blank -> non-blank),
+        // never overwrite their manual input silently.
+        if (currentFieldText.trim() != pinned.initialDraftText.trim()) {
             return false
         }
 
@@ -51,22 +42,30 @@ object InsertionGuard {
     }
 
     /**
-     * Verifies undo will only overwrite text if the field still contains the exact text we inserted.
+     * Verifies undo will only overwrite text if the same app, field, conversation fingerprint,
+     * and exact inserted text are still present.
      */
     fun canSafelyUndo(
         recordPackage: String,
         currentPackage: String,
         insertedText: String,
-        currentFieldText: String
+        currentFieldText: String,
+        recordFieldViewId: String = "",
+        currentFieldViewId: String = "",
+        recordWindowFingerprint: String = "",
+        currentWindowFingerprint: String = ""
     ): Boolean {
         if (recordPackage.isBlank() || recordPackage != currentPackage) return false
         if (insertedText.isBlank()) return false
+        if (recordFieldViewId.isNotBlank() && currentFieldViewId != recordFieldViewId) return false
+        if (recordWindowFingerprint.isNotBlank() && currentWindowFingerprint != recordWindowFingerprint) return false
         return currentFieldText.trim() == insertedText.trim()
     }
 
     /**
      * Prevents destroying the tail of an unusually long pre-existing draft (> 12 000 chars)
-     * that exceeded prompt context limits: appends cleanly instead of replacing.
+     * that exceeded prompt context limits: only replaces when proposed text preserves full length;
+     * otherwise appends cleanly.
      */
     fun resolveFinalTextToInsert(existingDraft: String, proposedBody: String): String {
         val cleanProposed = proposedBody.trim()
@@ -74,7 +73,9 @@ object InsertionGuard {
             return cleanProposed
         }
         if (cleanProposed.isBlank()) return existingDraft
-        if (cleanProposed.startsWith(existingDraft.take(200))) {
+        if (cleanProposed.length >= existingDraft.length &&
+            cleanProposed.startsWith(existingDraft.take(200))
+        ) {
             return cleanProposed
         }
         return "${existingDraft.trimEnd()}\n\n$cleanProposed"

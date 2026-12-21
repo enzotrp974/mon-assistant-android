@@ -193,8 +193,8 @@ class GeminiRestExpressClient(
                 val body = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
                     val msg = when (response.code) {
-                        400, 401, 403 -> "Clé API Gemini invalide ou expirée."
-                        429 -> "Gemini est très sollicité, réessaie dans un instant."
+                        400, 401, 403 -> "Clé API Gemini invalide ou expirée (${response.code})."
+                        429 -> "Limite de quota Gemini atteinte (429), réessaie dans un instant."
                         else -> "Erreur Gemini (${response.code})."
                     }
                     return@withContext Result.failure(IllegalStateException(msg))

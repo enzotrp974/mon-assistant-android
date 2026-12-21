@@ -3,14 +3,18 @@ package ch.monassistant.accessibility
 import java.text.Normalizer
 
 /**
- * Pure Kotlin filter excluding sensitive notifications, OTP/2FA verification codes,
- * and banking alerts before they ever enter the in-memory notification buffer.
+ * Pure Kotlin filter excluding sensitive notifications, OTP/2FA verification codes
+ * (contiguous or spaced/hyphenated like 123-456 / 123 456), and banking alerts
+ * before they ever enter the in-memory notification buffer.
  */
 object NotificationFilter {
 
-    private val otpCodeRegex = Regex("""(?<!\d)\d{4,8}(?!\d)""")
+    // Matches 4-8 contiguous digits OR grouped 2FA codes like "123 456", "123-456", "12 34 56", "1234-5678".
+    private val otpCodeRegex = Regex(
+        """(?<!\d)(?:\d{4,8}|\d{3}[\s-]\d{3}|\d{4}[\s-]\d{4}|\d{2}[\s-]\d{2}[\s-]\d{2})(?!\d)"""
+    )
 
-    private val sensitiveKeywords = listOf(
+    private val sensitiveKeywordPatterns: List<Regex> = listOf(
         "code",
         "codigo",
         "otp",
@@ -44,7 +48,21 @@ object NotificationFilter {
         "ne partagez jamais",
         "nao partilhe",
         "do not share"
-    )
+    ).map { kw ->
+        Regex("""(?<![\p{L}\p{Nd}])${Regex.escape(kw)}(?![\p{L}\p{Nd}])""")
+    }
+
+    private val unconditionalSecretPatterns: List<Regex> = listOf(
+        "mot de passe",
+        "password",
+        "passcode",
+        "ne le partagez",
+        "ne partagez jamais",
+        "nao partilhe",
+        "do not share"
+    ).map { kw ->
+        Regex("""(?<![\p{L}\p{Nd}])${Regex.escape(kw)}(?![\p{L}\p{Nd}])""")
+    }
 
     fun shouldIgnoreNotification(
         packageName: String,
@@ -57,20 +75,12 @@ object NotificationFilter {
         val combined = normalize("$sender $text")
         if (combined.isBlank()) return true
 
-        val hasDigitCode = otpCodeRegex.containsMatchIn(combined)
-        val hasSensitiveKeyword = sensitiveKeywords.any { keyword -> combined.contains(keyword) }
+        if (unconditionalSecretPatterns.any { it.containsMatchIn(combined) }) {
+            return true
+        }
 
-        // Block any 4-8 digit OTP/PIN/2FA code alongside a security/code keyword,
-        // or explicit "do not share" / password / banking alert phrasing.
-        if (hasDigitCode && hasSensitiveKeyword) return true
-        if (combined.contains("mot de passe") ||
-            combined.contains("password") ||
-            combined.contains("passcode") ||
-            combined.contains("ne le partagez") ||
-            combined.contains("ne partagez jamais") ||
-            combined.contains("nao partilhe") ||
-            combined.contains("do not share")
-        ) {
+        val hasDigitCode = otpCodeRegex.containsMatchIn(combined)
+        if (hasDigitCode && sensitiveKeywordPatterns.any { it.containsMatchIn(combined) }) {
             return true
         }
         return false

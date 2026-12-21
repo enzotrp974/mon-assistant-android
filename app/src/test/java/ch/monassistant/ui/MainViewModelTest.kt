@@ -379,7 +379,7 @@ class MainViewModelTest {
     }
 
     @Test
-    fun `enterDemoPreviewMode previews onboarding without persisting enzoSetupCompleted`() = runTest {
+    fun `enterDemoPreviewMode and completing onboarding in demo never persists dadOnboardingCompleted`() = runTest {
         val vm = createViewModel()
         advanceUntilIdle()
         assertEquals(AppRoute.ENZO_SETUP, vm.uiState.value.route)
@@ -388,6 +388,43 @@ class MainViewModelTest {
         advanceUntilIdle()
         assertEquals(AppRoute.DAD_ONBOARDING, vm.uiState.value.route)
         assertFalse(vm.uiState.value.profile.enzoSetupCompleted)
+
+        // Clicking "C'est parti !" in demo reaches main screen in memory without ruining Dad's surprise!
+        vm.completeDadOnboarding("Test", "Sig")
+        advanceUntilIdle()
+        assertEquals(AppRoute.ASSISTANT_MAIN, vm.uiState.value.route)
+        assertFalse(memoryRepo.getProfile().dadOnboardingCompleted)
+        assertFalse(memoryRepo.getProfile().enzoSetupCompleted)
+    }
+
+    @Test
+    fun `starting a fresh voice session after fallback resets isFallbackActive so Live audio is not spoken twice`() = runTest {
+        memoryRepo.seedProfile(
+            UserProfile(enzoSetupCompleted = true, dadOnboardingCompleted = true)
+        )
+        val vm = createViewModel()
+        advanceUntilIdle()
+
+        vm.startVoiceSession()
+        advanceUntilIdle()
+        liveSession.emitEvent(VoiceUiEvent.ConnectionFallback("Mode secours"))
+        advanceUntilIdle()
+        assertTrue(vm.uiState.value.isFallbackActive)
+
+        val draft = DraftMessage(id = "d-1", body = "Bonjour.", language = DraftLanguage.FRENCH)
+        liveSession.emitEvent(VoiceUiEvent.DraftProposed(draft))
+        advanceUntilIdle()
+        karaokeReader.speakCalls.clear()
+
+        // Modify by voice starts a fresh Live session -> must reset isFallbackActive!
+        vm.modifyDraftByVoice()
+        advanceUntilIdle()
+        assertFalse(vm.uiState.value.isFallbackActive)
+
+        liveSession.emitEvent(VoiceUiEvent.TranscriptAssistant("D'accord, je modifie."))
+        advanceUntilIdle()
+        assertEquals(0, karaokeReader.speakCalls.size)
+        assertEquals(VoiceSessionState.LISTENING, liveSession.stateFlow.value)
     }
 
     @Test

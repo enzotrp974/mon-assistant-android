@@ -10,12 +10,26 @@ import org.junit.Test
 class CouncilRemediationGuardsTest {
 
     @Test
-    fun `NotificationFilter blocks OTP 2FA codes and banking alerts while keeping normal messages`() {
+    fun `NotificationFilter blocks contiguous and spaced or hyphenated OTP codes without false positives`() {
         assertTrue(
             NotificationFilter.shouldIgnoreNotification(
                 packageName = "com.google.android.apps.messaging",
                 sender = "UBS",
                 text = "Votre code de vérification UBS est 482910. Ne le partagez jamais."
+            )
+        )
+        assertTrue(
+            NotificationFilter.shouldIgnoreNotification(
+                packageName = "com.whatsapp",
+                sender = "WhatsApp",
+                text = "Votre code de connexion est 123-456"
+            )
+        )
+        assertTrue(
+            NotificationFilter.shouldIgnoreNotification(
+                packageName = "com.samsung.android.messaging",
+                sender = "SMS",
+                text = "Votre code de connexion est 123 456"
             )
         )
         assertTrue(
@@ -32,6 +46,14 @@ class CouncilRemediationGuardsTest {
                 text = "Paiement reçu 40 CHF"
             )
         )
+        // Must NOT false-positive on "Important" (contains substring "tan") + postal code 1202!
+        assertFalse(
+            NotificationFilter.shouldIgnoreNotification(
+                packageName = "com.google.android.gm",
+                sender = "Régie",
+                text = "Important : livraison chantier 1202 Genève demain matin"
+            )
+        )
         assertFalse(
             NotificationFilter.shouldIgnoreNotification(
                 packageName = "com.whatsapp",
@@ -42,11 +64,11 @@ class CouncilRemediationGuardsTest {
     }
 
     @Test
-    fun `InsertionGuard rejects target mismatch when user switches app or conversation`() {
+    fun `InsertionGuard rejects target mismatch including empty-to-typed draft and missing fingerprint`() {
         val pinned = PinnedInsertionTarget(
             packageName = "com.whatsapp",
             fieldViewId = "com.whatsapp:id/entry",
-            initialDraftText = "Bonjour",
+            initialDraftText = "",
             windowFingerprint = "Paulo"
         )
 
@@ -55,7 +77,27 @@ class CouncilRemediationGuardsTest {
                 pinned = pinned,
                 currentPackage = "com.whatsapp",
                 currentFieldViewId = "com.whatsapp:id/entry",
-                currentFieldText = "Bonjour",
+                currentFieldText = "",
+                currentWindowFingerprint = "Paulo"
+            )
+        )
+        // Null pinned target rejected
+        assertFalse(
+            InsertionGuard.isPinnedTargetStillValid(
+                pinned = null,
+                currentPackage = "com.whatsapp",
+                currentFieldViewId = "com.whatsapp:id/entry",
+                currentFieldText = "",
+                currentWindowFingerprint = "Paulo"
+            )
+        )
+        // User typed into previously empty field while waiting -> reject overwrite!
+        assertFalse(
+            InsertionGuard.isPinnedTargetStillValid(
+                pinned = pinned,
+                currentPackage = "com.whatsapp",
+                currentFieldViewId = "com.whatsapp:id/entry",
+                currentFieldText = "Finalement non",
                 currentWindowFingerprint = "Paulo"
             )
         )
@@ -65,42 +107,69 @@ class CouncilRemediationGuardsTest {
                 pinned = pinned,
                 currentPackage = "com.google.android.gm",
                 currentFieldViewId = "com.whatsapp:id/entry",
-                currentFieldText = "Bonjour",
+                currentFieldText = "",
                 currentWindowFingerprint = "Paulo"
             )
         )
-        // Switched WhatsApp chat (different header fingerprint)
+        // Switched WhatsApp chat or fingerprint became blank
         assertFalse(
             InsertionGuard.isPinnedTargetStillValid(
                 pinned = pinned,
                 currentPackage = "com.whatsapp",
                 currentFieldViewId = "com.whatsapp:id/entry",
-                currentFieldText = "Bonjour",
+                currentFieldText = "",
                 currentWindowFingerprint = "Régie Immo"
             )
         )
-        // User manually typed something else while waiting
         assertFalse(
             InsertionGuard.isPinnedTargetStillValid(
                 pinned = pinned,
                 currentPackage = "com.whatsapp",
                 currentFieldViewId = "com.whatsapp:id/entry",
-                currentFieldText = "Finalement j'annule",
+                currentFieldText = "",
+                currentWindowFingerprint = ""
+            )
+        )
+        // Focused field viewId changed (e.g. To vs Body mismatch)
+        assertFalse(
+            InsertionGuard.isPinnedTargetStillValid(
+                pinned = pinned,
+                currentPackage = "com.whatsapp",
+                currentFieldViewId = "com.whatsapp:id/subject",
+                currentFieldText = "",
                 currentWindowFingerprint = "Paulo"
             )
         )
     }
 
     @Test
-    fun `InsertionGuard canSafelyUndo only allows undo when exact inserted text is still present`() {
+    fun `InsertionGuard canSafelyUndo checks exact text, field id, and conversation fingerprint`() {
         assertTrue(
             InsertionGuard.canSafelyUndo(
                 recordPackage = "com.whatsapp",
                 currentPackage = "com.whatsapp",
                 insertedText = "J'arrive dans 10 minutes.",
-                currentFieldText = "J'arrive dans 10 minutes."
+                currentFieldText = "J'arrive dans 10 minutes.",
+                recordFieldViewId = "com.whatsapp:id/entry",
+                currentFieldViewId = "com.whatsapp:id/entry",
+                recordWindowFingerprint = "Paulo",
+                currentWindowFingerprint = "Paulo"
             )
         )
+        // Different conversation in the same app containing identical text -> reject!
+        assertFalse(
+            InsertionGuard.canSafelyUndo(
+                recordPackage = "com.whatsapp",
+                currentPackage = "com.whatsapp",
+                insertedText = "J'arrive dans 10 minutes.",
+                currentFieldText = "J'arrive dans 10 minutes.",
+                recordFieldViewId = "com.whatsapp:id/entry",
+                currentFieldViewId = "com.whatsapp:id/entry",
+                recordWindowFingerprint = "Paulo",
+                currentWindowFingerprint = "Marc"
+            )
+        )
+        // Manually modified text -> reject!
         assertFalse(
             InsertionGuard.canSafelyUndo(
                 recordPackage = "com.whatsapp",
@@ -109,22 +178,18 @@ class CouncilRemediationGuardsTest {
                 currentFieldText = "Texte modifié manuellement"
             )
         )
-        assertFalse(
-            InsertionGuard.canSafelyUndo(
-                recordPackage = "com.whatsapp",
-                currentPackage = "com.google.android.gm",
-                insertedText = "J'arrive dans 10 minutes.",
-                currentFieldText = "J'arrive dans 10 minutes."
-            )
-        )
     }
 
     @Test
-    fun `InsertionGuard appends instead of clobbering very long existing drafts`() {
-        val longDraft = "A".repeat(InsertionGuard.LONG_DRAFT_THRESHOLD_CHARS + 50)
-        val result = InsertionGuard.resolveFinalTextToInsert(longDraft, "Merci beaucoup, cordialement.")
-        assertTrue(result.startsWith(longDraft))
-        assertTrue(result.endsWith("Merci beaucoup, cordialement."))
+    fun `InsertionGuard preserves long draft tail even when AI returns matching prefix but truncated tail`() {
+        val longDraft = "Debut identique du tres long mail professionnel. " +
+            "A".repeat(InsertionGuard.LONG_DRAFT_THRESHOLD_CHARS + 50) +
+            " FIN_A_NE_JAMAIS_PERDRE"
+        val truncatedProposal = longDraft.take(3_000) + "\nMerci beaucoup."
+
+        val result = InsertionGuard.resolveFinalTextToInsert(longDraft, truncatedProposal)
+        assertTrue(result.contains("FIN_A_NE_JAMAIS_PERDRE"))
+        assertTrue(result.endsWith("Merci beaucoup."))
 
         assertEquals(
             "Bonjour Madame, merci.",
@@ -141,7 +206,6 @@ class CouncilRemediationGuardsTest {
             PinnedInsertionTarget(packageName = "com.whatsapp")
         )
         assertTrue(MonAssistantRuntime.consumeInternalLaunchToken(token))
-        // Second consumption must fail (single-use nonce)
         assertFalse(MonAssistantRuntime.consumeInternalLaunchToken(token))
         assertEquals("com.whatsapp", MonAssistantRuntime.consumePendingPinnedTarget()?.packageName)
         assertEquals(null, MonAssistantRuntime.consumePendingPinnedTarget())

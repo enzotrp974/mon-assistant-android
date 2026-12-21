@@ -323,7 +323,7 @@ class MediaAudioEngine {
             item.generation == playbackGeneration.get()
         ) {
             val chunkLen = minOf(PLAYBACK_SLICE_BYTES, pcm.size - offset)
-            synchronized(playbackLock) {
+            val written = synchronized(playbackLock) {
                 if (!running.get() || muted.get() || item.generation != playbackGeneration.get()) {
                     return
                 }
@@ -335,22 +335,22 @@ class MediaAudioEngine {
                         track.play()
                     }
                 }
-                val written = runCatching {
+                runCatching {
                     track.write(pcm, offset, chunkLen, AudioTrack.WRITE_NON_BLOCKING)
                 }.getOrDefault(-1)
-                if (written < 0) {
+            }
+            if (written < 0) {
+                return
+            }
+            if (written == 0) {
+                // Sleep OUTSIDE playbackLock so flushPlayback()/stop() never block on UI thread.
+                try {
+                    Thread.sleep(10L)
+                } catch (_: InterruptedException) {
                     return
                 }
-                if (written == 0) {
-                    // Track buffer full; release lock and yield briefly so flushPlayback()/stop() never block UI thread.
-                    try {
-                        Thread.sleep(10L)
-                    } catch (_: InterruptedException) {
-                        return
-                    }
-                } else {
-                    offset += written
-                }
+            } else {
+                offset += written
             }
         }
     }

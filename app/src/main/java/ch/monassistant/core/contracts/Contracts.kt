@@ -59,7 +59,7 @@ interface ScreenContextProvider {
 
     fun currentSnapshot(): ScreenContextSnapshot
     fun refreshCurrentSnapshot(): ScreenContextSnapshot = currentSnapshot()
-    fun pinCurrentTarget(): PinnedInsertionTarget? = null
+    fun pinCurrentTarget(preferFocusedFieldOnly: Boolean = false): PinnedInsertionTarget? = null
     suspend fun requestInsertText(
         subject: String?,
         body: String,

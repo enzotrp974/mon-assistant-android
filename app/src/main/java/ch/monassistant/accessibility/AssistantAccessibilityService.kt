@@ -12,6 +12,7 @@ import android.provider.Settings
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
+import android.widget.Toast
 import ch.monassistant.core.contracts.ScreenContextProvider
 import ch.monassistant.core.model.AppContextKind
 import ch.monassistant.core.model.InsertionResult
@@ -43,6 +44,8 @@ class AssistantAccessibilityService : AccessibilityService(), ScreenContextProvi
 
     private data class UndoRecord(
         val packageName: String,
+        val fieldViewId: String,
+        val windowFingerprint: String,
         val insertedBodyText: String,
         val previousBodyText: String,
         val insertedSubjectText: String?,
@@ -120,7 +123,7 @@ class AssistantAccessibilityService : AccessibilityService(), ScreenContextProvi
         return _latestSnapshotFlow.value
     }
 
-    override fun pinCurrentTarget(): PinnedInsertionTarget? {
+    override fun pinCurrentTarget(preferFocusedFieldOnly: Boolean): PinnedInsertionTarget? {
         val snapshot = refreshCurrentSnapshot()
         if (snapshot.isSensitive || !snapshot.hasTargetField) return null
 
@@ -129,9 +132,13 @@ class AssistantAccessibilityService : AccessibilityService(), ScreenContextProvi
         if (root.packageName?.toString() != targetPkg) return null
 
         val editableNodes = collectEditableNodes(root).filter { !it.isPassword }
-        val focusedNode = editableNodes.firstOrNull { it.isFocused }
         val subjectNode = editableNodes.firstOrNull { isSubjectAccessibilityNode(it) }
-        val targetNode = focusedNode ?: findTargetBodyNode(editableNodes, subjectNode)
+        val targetNode = if (preferFocusedFieldOnly) {
+            editableNodes.firstOrNull { it.isFocused }
+                ?: findTargetBodyNode(editableNodes, subjectNode)
+        } else {
+            findTargetBodyNode(editableNodes, subjectNode)
+        }
 
         val fieldViewId = targetNode?.viewIdResourceName.orEmpty()
         val fieldHintOrDesc = targetNode?.hintText?.toString()
@@ -161,15 +168,21 @@ class AssistantAccessibilityService : AccessibilityService(), ScreenContextProvi
 
             if (targetPkg.isNullOrBlank() || SensitiveAppGuard.isSensitivePackage(targetPkg)) {
                 copyToClipboard(body)
+                showOverlayToast("Texte copié — appuie longuement pour coller")
                 MonAssistantRuntime.publishInsertionResult(InsertionResult.COPIED_ONLY)
                 onResult(InsertionResult.COPIED_ONLY)
                 return@launch
             }
 
-            // Wait naturally for the underlying app to resurface after MainActivity moves to background.
+            // Wait naturally for the underlying compose screen to resurface after moveTaskToBack(true).
+            // Never force-relaunch the launcher activity (which could reset Gmail to the inbox).
             val resurfaced = awaitTargetWindow(targetPkg, NATURAL_RESURFACE_TIMEOUT_MS)
             if (!resurfaced) {
-                bringPackageToForegroundAndAwait(targetPkg)
+                copyToClipboard(body)
+                showOverlayToast("Texte copié — appuie longuement pour coller")
+                MonAssistantRuntime.publishInsertionResult(InsertionResult.COPIED_ONLY)
+                onResult(InsertionResult.COPIED_ONLY)
+                return@launch
             }
             delay(140L)
 
@@ -179,6 +192,14 @@ class AssistantAccessibilityService : AccessibilityService(), ScreenContextProvi
                 pinnedTarget = pinnedTarget,
                 preferFocusedFieldOnly = false
             )
+            when (result) {
+                InsertionResult.COPIED_ONLY ->
+                    showOverlayToast("Texte copié — appuie longuement pour coller")
+                InsertionResult.FAILED ->
+                    showOverlayToast("Collage impossible ici — texte disponible dans Mon Assistant")
+                InsertionResult.INSERTED_DIRECTLY,
+                InsertionResult.INSERTED_VIA_PASTE -> Unit
+            }
             MonAssistantRuntime.publishInsertionResult(result)
             onResult(result)
         }
@@ -278,6 +299,8 @@ class AssistantAccessibilityService : AccessibilityService(), ScreenContextProvi
             if (bodyResult == InsertionResult.INSERTED_DIRECTLY || bodyResult == InsertionResult.INSERTED_VIA_PASTE) {
                 lastUndoRecord = UndoRecord(
                     packageName = targetPkg,
+                    fieldViewId = targetNode.viewIdResourceName.orEmpty(),
+                    windowFingerprint = currentFingerprint,
                     insertedBodyText = finalBodyText,
                     previousBodyText = currentBodyText,
                     insertedSubjectText = insertedSubjectValue,
@@ -315,11 +338,20 @@ class AssistantAccessibilityService : AccessibilityService(), ScreenContextProvi
             } ?: return@withContext false
 
             val currentText = readEffectiveNodeText(targetNode)
+            val observedNow = collectObservedNodes(targetRoot)
+            val currentVisible = ScreenContextClassifier.extractVisibleText(observedNow)
+            val currentSubj = subjectNode?.let(::readEffectiveNodeText).orEmpty()
+            val currentFingerprint = computeWindowFingerprint(currentVisible, currentSubj)
+
             if (!InsertionGuard.canSafelyUndo(
                     recordPackage = record.packageName,
                     currentPackage = rootPkg,
                     insertedText = record.insertedBodyText,
-                    currentFieldText = currentText
+                    currentFieldText = currentText,
+                    recordFieldViewId = record.fieldViewId,
+                    currentFieldViewId = targetNode.viewIdResourceName.orEmpty(),
+                    recordWindowFingerprint = record.windowFingerprint,
+                    currentWindowFingerprint = currentFingerprint
                 )
             ) {
                 lastUndoRecord = null
@@ -386,15 +418,16 @@ class AssistantAccessibilityService : AccessibilityService(), ScreenContextProvi
         val currentWindows = runCatching { windows }.getOrDefault(emptyList())
         val imeTopPx = detectKeyboardTopPx(currentWindows)
         val imeVisible = imeTopPx != null
+        // Publish real keyboard top BEFORE visibility=true so overlay positions accurately on first frame.
+        if (imeTopPx != null) {
+            MonAssistantRuntime.updateImeTopPx(imeTopPx)
+        }
         if (_keyboardVisibleFlow.value != imeVisible) {
             _keyboardVisibleFlow.value = imeVisible
         }
         MonAssistantRuntime.updateKeyboardVisibility(imeVisible)
-        if (imeTopPx != null) {
-            MonAssistantRuntime.updateImeTopPx(imeTopPx)
-            if (!overlayStartAttempted) {
-                ensureOverlayServiceRunning()
-            }
+        if (imeTopPx != null && !overlayStartAttempted) {
+            ensureOverlayServiceRunning()
         }
 
         val activePkg = resolveActivePackageName(eventPackage, currentWindows) ?: return
@@ -652,6 +685,12 @@ class AssistantAccessibilityService : AccessibilityService(), ScreenContextProvi
         clipboard.setPrimaryClip(ClipData.newPlainText("Mon Assistant", text))
     }
 
+    private fun showOverlayToast(message: String) {
+        runCatching {
+            Toast.makeText(applicationContext, message, Toast.LENGTH_LONG).show()
+        }
+    }
+
     private fun computeWindowFingerprint(visibleText: String, existingSubject: String): String {
         val header = visibleText.lineSequence()
             .map { it.trim() }
@@ -746,7 +785,7 @@ class AssistantAccessibilityService : AccessibilityService(), ScreenContextProvi
 
     companion object {
         private const val MIN_EXTRACTION_INTERVAL_MS = 600L
-        private const val NATURAL_RESURFACE_TIMEOUT_MS = 550L
+        private const val NATURAL_RESURFACE_TIMEOUT_MS = 1_200L
         private const val TARGET_SWITCH_TIMEOUT_MS = 1_500L
         private const val MIN_IME_HEIGHT_PX = 40
         private const val MAX_TREE_DEPTH = 24

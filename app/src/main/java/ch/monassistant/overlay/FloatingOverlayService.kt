@@ -142,6 +142,40 @@ class FloatingOverlayService : Service() {
                 }
             }
         }
+
+        // Dynamically reposition bubble or Express bar whenever Samsung keyboard resizes/animates.
+        serviceScope.launch {
+            MonAssistantRuntime.overlayImeTopPx.collect { imeTop ->
+                if (imeTop <= 0) return@collect
+                repositionForImeHeight()
+            }
+        }
+    }
+
+    private fun repositionForImeHeight() {
+        val metrics = screenBounds()
+        if (isBubbleAttached) {
+            val bubble = bubbleView ?: return
+            val params = bubbleParams ?: return
+            val bubbleSize = bubbleSizePx()
+            val minY = topSafeY(metrics)
+            val maxY = maxAboveKeyboardBubbleY(metrics, bubbleSize)
+            val clampedY = params.y.coerceIn(minY, maxY)
+            if (clampedY != params.y || savedY == null) {
+                params.y = if (savedY == null) maxY else clampedY
+                dragFloatY = params.y.toFloat()
+                runCatching { windowManager.updateViewLayout(bubble, params) }
+            }
+        }
+        if (isExpressBarAttached) {
+            val bar = expressBarView ?: return
+            val params = expressBarParams ?: return
+            val newY = maxAboveKeyboardBubbleY(metrics, dpToPx(76))
+            if (params.y != newY) {
+                params.y = newY
+                runCatching { windowManager.updateViewLayout(bar, params) }
+            }
+        }
     }
 
     private fun showBubble() {
@@ -295,7 +329,7 @@ class FloatingOverlayService : Service() {
 
         val screenProvider = MonAssistantRuntime.screenProvider()
         screenProvider.refreshCurrentSnapshot()
-        val pinnedTarget = screenProvider.pinCurrentTarget()
+        val pinnedTarget = screenProvider.pinCurrentTarget(preferFocusedFieldOnly = false)
         val launchToken = MonAssistantRuntime.issueInternalLaunchToken(pinnedTarget)
 
         val intent = Intent(this, MainActivity::class.java).apply {
@@ -341,9 +375,12 @@ class FloatingOverlayService : Service() {
         mode = OverlayMode.EXPRESS_LISTENING
         renderExpressListeningState()
 
+        // Overlay bar is now visible on screen -> valid Android 14+ foreground exemption to promote microphone FGS.
+        ensureForeground(withMicrophone = hasRecordAudioPermission())
+
         val screenProvider = MonAssistantRuntime.screenProvider()
         val initialSnapshot = screenProvider.refreshCurrentSnapshot()
-        val pinnedTarget = screenProvider.pinCurrentTarget()
+        val pinnedTarget = screenProvider.pinCurrentTarget(preferFocusedFieldOnly = true)
 
         val recorder = ExpressAudioRecorder(this)
         expressRecorder = recorder
@@ -356,6 +393,7 @@ class FloatingOverlayService : Service() {
                     }
                 }
 
+                ensureForeground(withMicrophone = false)
                 if (!isActive) return@launch
 
                 when (capture) {
@@ -380,6 +418,7 @@ class FloatingOverlayService : Service() {
                     }
                 }
             } catch (_: CancellationException) {
+                ensureForeground(withMicrophone = false)
             }
         }
     }
@@ -624,14 +663,29 @@ class FloatingOverlayService : Service() {
     private fun ensureForeground(withMicrophone: Boolean) {
         val notification = buildOverlayNotification()
         val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            if (withMicrophone && hasRecordAudioPermission()) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            } else {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            }
         } else {
             0
         }
 
         try {
             ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
-        } catch (_: SecurityException) {
+        } catch (_: Throwable) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && withMicrophone) {
+                runCatching {
+                    ServiceCompat.startForeground(
+                        this,
+                        NOTIFICATION_ID,
+                        notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                    )
+                }
+            }
         }
     }
 
@@ -723,7 +777,9 @@ class FloatingOverlayService : Service() {
         fun start(context: Context) {
             if (!Settings.canDrawOverlays(context)) return
             val intent = Intent(context, FloatingOverlayService::class.java)
-            ContextCompat.startForegroundService(context, intent)
+            runCatching {
+                ContextCompat.startForegroundService(context, intent)
+            }
         }
 
         fun stop(context: Context) {

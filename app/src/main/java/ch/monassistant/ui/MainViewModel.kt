@@ -74,7 +74,8 @@ data class MainUiState(
     val showHiddenSettings: Boolean = false,
     val showRecentDrafts: Boolean = false,
     val shouldFinishToTargetApp: Boolean = false,
-    val isDemoPreviewMode: Boolean = false
+    val isDemoPreviewMode: Boolean = false,
+    val demoOnboardingCompleted: Boolean = false
 )
 
 class MainViewModel(
@@ -165,7 +166,12 @@ class MainViewModel(
     }
 
     private fun applyProfile(profile: UserProfile) {
-        val newRoute = resolveRoute(profile, _uiState.value.isDemoPreviewMode)
+        val currentState = _uiState.value
+        val newRoute = resolveRoute(
+            profile = profile,
+            demoPreviewMode = currentState.isDemoPreviewMode,
+            demoOnboardingCompleted = currentState.demoOnboardingCompleted
+        )
         _uiState.update { current ->
             current.copy(
                 profile = profile,
@@ -178,10 +184,14 @@ class MainViewModel(
         }
     }
 
-    private fun resolveRoute(profile: UserProfile, demoPreviewMode: Boolean = false): AppRoute {
+    private fun resolveRoute(
+        profile: UserProfile,
+        demoPreviewMode: Boolean = false,
+        demoOnboardingCompleted: Boolean = false
+    ): AppRoute {
         return when {
             !profile.enzoSetupCompleted && !demoPreviewMode -> AppRoute.ENZO_SETUP
-            !profile.dadOnboardingCompleted -> AppRoute.DAD_ONBOARDING
+            !profile.dadOnboardingCompleted && !(demoPreviewMode && demoOnboardingCompleted) -> AppRoute.DAD_ONBOARDING
             else -> AppRoute.ASSISTANT_MAIN
         }
     }
@@ -318,16 +328,21 @@ class MainViewModel(
 
     fun completeEnzoSetup() {
         val updated = _uiState.value.profile.copy(enzoSetupCompleted = true)
-        _uiState.update { it.copy(isDemoPreviewMode = false) }
+        _uiState.update { it.copy(isDemoPreviewMode = false, demoOnboardingCompleted = false) }
         saveProfileInternal(updated)
     }
 
-    /** Permet à Enzo de prévisualiser les écrans sans marquer l'installation comme terminée. */
+    /** Permet à Enzo de prévisualiser les écrans sans marquer l'installation ou l'accueil comme terminés. */
     fun enterDemoPreviewMode() {
         _uiState.update { current ->
             current.copy(
                 isDemoPreviewMode = true,
-                route = resolveRoute(current.profile, demoPreviewMode = true)
+                demoOnboardingCompleted = false,
+                route = resolveRoute(
+                    profile = current.profile,
+                    demoPreviewMode = true,
+                    demoOnboardingCompleted = false
+                )
             )
         }
     }
@@ -357,6 +372,20 @@ class MainViewModel(
 
     fun completeDadOnboarding(firstName: String, signature: String) {
         karaokeReader?.stop()
+        if (_uiState.value.isDemoPreviewMode && !_uiState.value.profile.enzoSetupCompleted) {
+            // En mode démo, avancer uniquement en mémoire pour préserver l'effet surprise de Papa.
+            _uiState.update { current ->
+                current.copy(
+                    demoOnboardingCompleted = true,
+                    route = resolveRoute(
+                        profile = current.profile,
+                        demoPreviewMode = true,
+                        demoOnboardingCompleted = true
+                    )
+                )
+            }
+            return
+        }
         val cleanFirstName = firstName.trim()
         val cleanSignature = signature.trim()
         val updated = _uiState.value.profile.copy(
@@ -371,15 +400,21 @@ class MainViewModel(
         karaokeReader?.stop()
         stopVoiceSession()
         val updated = _uiState.value.profile.copy(dadOnboardingCompleted = false)
+        _uiState.update { it.copy(showHiddenSettings = false, demoOnboardingCompleted = false) }
         saveProfileInternal(updated)
-        _uiState.update { it.copy(showHiddenSettings = false) }
     }
 
     fun reopenEnzoSetup() {
         karaokeReader?.stop()
         stopVoiceSession()
         val updated = _uiState.value.profile.copy(enzoSetupCompleted = false)
-        _uiState.update { it.copy(showHiddenSettings = false, isDemoPreviewMode = false) }
+        _uiState.update {
+            it.copy(
+                showHiddenSettings = false,
+                isDemoPreviewMode = false,
+                demoOnboardingCompleted = false
+            )
+        }
         saveProfileInternal(updated)
     }
 
@@ -426,6 +461,7 @@ class MainViewModel(
         }
 
         karaokeReader?.stop()
+        resumeMicAfterFallbackTts = false
         stopActiveSessionOnly()
 
         val baseContext = if (currentState.isContextDismissed) {
@@ -450,9 +486,12 @@ class MainViewModel(
                 assistantMode = AssistantScreenMode.CONVERSATION,
                 sessionState = VoiceSessionState.CONNECTING,
                 audioLevel = 0f,
+                lastUserTranscript = "",
+                lastAssistantMessage = "",
                 webVerificationQuery = null,
                 sessionErrorMessage = null,
                 fallbackNotice = null,
+                isFallbackActive = false,
                 insertionFeedback = null
             )
         }
@@ -836,7 +875,11 @@ class MainViewModel(
         _uiState.update {
             it.copy(
                 profile = updated,
-                route = resolveRoute(updated, it.isDemoPreviewMode)
+                route = resolveRoute(
+                    profile = updated,
+                    demoPreviewMode = it.isDemoPreviewMode,
+                    demoOnboardingCompleted = it.demoOnboardingCompleted
+                )
             )
         }
         viewModelScope.launch {
