@@ -31,6 +31,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Chat
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
@@ -555,6 +556,45 @@ private fun DraftReviewContent(
         val isTight = maxHeight / LocalDensity.current.fontScale < 560.dp
 
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = if (isReading) "Je lis · ${draft.language.displayName}" else "Message prêt · ${draft.language.displayName}",
+                    fontSize = 16.sp,
+                    lineHeight = 22.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = if (isReading) MonAssistantColors.EmeraldInk else MonAssistantColors.InkMuted
+                )
+                Surface(
+                    onClick = onNewMessage,
+                    color = MonAssistantColors.CrispWhite,
+                    contentColor = MonAssistantColors.EmeraldInk,
+                    shape = RoundedCornerShape(999.dp),
+                    border = BorderStroke(1.2.dp, MonAssistantColors.WarmBorder)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Add,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = "Nouveau",
+                            fontSize = 15.sp,
+                            lineHeight = 20.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
+
             // Un nouveau message repart du haut de la feuille.
             key(draft.id) {
                 Column(
@@ -566,10 +606,10 @@ private fun DraftReviewContent(
                     KaraokeTextCard(
                         text = draft.body,
                         karaokeState = state.karaokeState,
-                        language = draft.language,
+                        language = null,
                         subject = draft.subject,
                         onCopySubject = onCopySubject,
-                        onNewMessage = onNewMessage,
+                        onNewMessage = null,
                         // Laisse la place à l'ombre de la feuille.
                         modifier = Modifier.padding(horizontal = 2.dp, vertical = 2.dp)
                     )
