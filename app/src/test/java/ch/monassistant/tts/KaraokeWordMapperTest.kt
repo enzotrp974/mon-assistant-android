@@ -184,4 +184,15 @@ class KaraokeWordMapperTest {
 
         assertEquals(emptyList<WordTiming>(), KaraokeWordMapper.estimateSchedule("   "))
     }
+
+    @Test
+    fun `findWordStartForTap snaps middle of word and whitespace to nearest word start`() {
+        val text = "Bonjour l'immeuble Henry-Moussard"
+        // "Bonjour" = 0..7, "l'immeuble" = 8..18, "Henry-Moussard" = 19..33
+        assertEquals(0, KaraokeWordMapper.findWordStartForTap(text, 3))
+        assertEquals(8, KaraokeWordMapper.findWordStartForTap(text, 12))
+        assertEquals(19, KaraokeWordMapper.findWordStartForTap(text, 18)) // space -> next word
+        assertEquals(19, KaraokeWordMapper.findWordStartForTap(text, 25))
+        assertEquals(0, KaraokeWordMapper.findWordStartForTap("", 0))
+    }
 }

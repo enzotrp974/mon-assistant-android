@@ -7,10 +7,12 @@ Application Android vocale pensée pour aider un proche qui ne sait pas écrire 
 - **Bulle flottante discrète (clavier ouvert uniquement)** : apparaît uniquement au-dessus du clavier, masquée automatiquement sur les applis bancaires et mots de passe.
   - **Appui simple** : mode Express sur place (recherche web, courte réponse) avec annulation rapide.
   - **Maintien 0,75 s** : ouvre l'assistant en plein écran avec le contexte ambiant du message à l'écran.
-- **Conversation vocale naturelle FR / PT (Gemini Live API)** : audio média normal du téléphone, bouton **Couper le son** (mode muet strict), bouton **Pause / Micro** pour les endroits bruyants, et vérification internet en direct (adresses, noms propres, entreprises).
-- **Relecture géante avec suivi mot par mot (Karaoké)** : texte en très gros caractères, lecture vocale synchronisée mot par mot, retouches libres à la voix, fusion des mails commencés en plusieurs fois et génération d'Objet sur les nouveaux mails.
+- **Conversation vocale naturelle FR / PT (Gemini Live API)** : audio média normal du téléphone, bouton **Couper le son** (mode muet strict), bouton **Pause / Micro** pour les endroits bruyants, résumé oral automatique en 1 phrase simple du message reçu, et vérification internet en direct (adresses, noms propres, entreprises).
+- **Relecture géante avec suivi mot par mot (Karaoké)** : texte en très gros caractères, lecture vocale synchronisée mot par mot, **Toucher-pour-Lire** (appuyer sur n'importe quel mot relance la lecture à partir de ce mot exact), barre de progression discrète, **3 puces de retouche en 1 appui** (`Plus court`, `Plus poli`, `En portugais` / `En français`), retouches libres à la voix, fusion des mails commencés en plusieurs fois et génération d'Objet sur les nouveaux mails.
+- **Auto-amélioratif en silence** : apprend automatiquement la signature, le ton par interlocuteur (vouvoiement pro / tutoiement amical) et les lieux/adresses récurrents à partir des messages validés, sans jamais demander de remplir un formulaire.
+- **Zéro maintenance** : auto-réparation des modèles Gemini (basculer automatiquement si Google remplace un modèle, avec rafraîchissement silencieux hebdomadaire), détection douce si Samsung met la bulle ou l'accessibilité en pause, et vérificateur de mises à jour intégré dans les réglages cachés.
 - **Collage sécurisé, jamais d'envoi automatique** : insère le message propre dans Gmail, Samsung Mail, WhatsApp, SMS ou navigateur, mais laisse toujours l'utilisateur appuyer sur Envoyer.
-- **Effet surprise & mémoire locale** : mise en route guidée en 1 minute pour l'installateur (clé API Gemini par QR code ou collage en 1 appui, autorisations Samsung et batterie non restreinte), puis accueil vocal chaleureux pour l'utilisateur final.
+- **Effet surprise & mémoire locale** : mise en route guidée en 1 minute pour l'installateur (clé API Gemini par QR code ou collage en 1 appui, autorisations Samsung et batterie non restreinte), puis accueil 100 % vocal (zéro champ à taper) pour l'utilisateur final.
 
 ## Sécurité & Vie privée
 

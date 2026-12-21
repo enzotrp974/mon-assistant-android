@@ -83,7 +83,9 @@ data class MemoryEntry(
     val category: MemoryCategory,
     val label: String,
     val value: String,
-    val updatedAtMs: Long = System.currentTimeMillis()
+    val updatedAtMs: Long = System.currentTimeMillis(),
+    val usageCount: Int = 1,
+    val isAutoLearned: Boolean = false
 )
 
 @Serializable
@@ -148,7 +150,8 @@ data class PinnedInsertionTarget(
 data class GeminiModelConfig(
     val liveModel: String = DEFAULT_LIVE_MODEL,
     val fastModel: String = DEFAULT_FAST_MODEL,
-    val voiceName: String = DEFAULT_VOICE_NAME
+    val voiceName: String = DEFAULT_VOICE_NAME,
+    val lastModelRefreshMs: Long = 0L
 ) {
     companion object {
         const val DEFAULT_LIVE_MODEL = "models/gemini-2.5-flash-native-audio-preview-09-2025"
@@ -157,6 +160,20 @@ data class GeminiModelConfig(
         val SUPPORTED_VOICES = listOf("Aoede", "Kore", "Puck", "Charon", "Fenrir")
     }
 }
+
+enum class QuickRewriteAction(val labelFr: String) {
+    SHORTER("Plus court"),
+    MORE_POLITE("Plus poli"),
+    TO_PORTUGUESE("En portugais"),
+    TO_FRENCH("En français")
+}
+
+data class UpdateCheckResult(
+    val hasUpdate: Boolean,
+    val latestVersion: String = "",
+    val downloadUrl: String = "",
+    val message: String
+)
 
 data class ApiKeyValidationResult(
     val isValid: Boolean,

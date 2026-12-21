@@ -2,10 +2,14 @@ package ch.monassistant.ui.assistant
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.relocation.BringIntoViewRequester
@@ -27,11 +31,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
@@ -45,8 +51,8 @@ import ch.monassistant.ui.theme.MonAssistantColors
 import ch.monassistant.ui.theme.MonAssistantTextStyles
 
 /**
- * La feuille de papier : objet éventuel, puis texte lu mot à mot. Elle n'a pas de défilement
- * propre ; c'est l'écran qui défile, et le mot lu est ramené dans la partie visible.
+ * La feuille de papier : objet éventuel, puis texte lu mot à mot.
+ * Toucher n'importe quel mot relance la lecture à partir de ce mot exact.
  */
 @Composable
 fun KaraokeTextCard(
@@ -56,9 +62,16 @@ fun KaraokeTextCard(
     language: DraftLanguage? = null,
     subject: String? = null,
     onCopySubject: ((String) -> Unit)? = null,
-    onNewMessage: (() -> Unit)? = null
+    onNewMessage: (() -> Unit)? = null,
+    onTapCharOffset: ((Int) -> Unit)? = null
 ) {
     val cleanSubject = subject?.trim().orEmpty()
+    val subjectOffset = if (cleanSubject.isNotBlank()) MainViewModel.SUBJECT_PREFIX.length else 0
+    val bodyOffset = if (cleanSubject.isNotBlank()) {
+        MainViewModel.SUBJECT_PREFIX.length + cleanSubject.length + MainViewModel.SUBJECT_BODY_SEPARATOR.length
+    } else {
+        0
+    }
     val fullSpokenText = if (cleanSubject.isNotBlank()) {
         "${MainViewModel.SUBJECT_PREFIX}$cleanSubject${MainViewModel.SUBJECT_BODY_SEPARATOR}$text"
     } else {
@@ -67,11 +80,16 @@ fun KaraokeTextCard(
     val isReading = karaokeState.isSpeaking &&
         (karaokeState.text == fullSpokenText || karaokeState.text == text)
 
-    val subjectKaraokeState = remember(karaokeState, cleanSubject, fullSpokenText) {
+    val readingProgress = if (isReading && fullSpokenText.isNotEmpty() && karaokeState.highlightEnd > 0) {
+        (karaokeState.highlightEnd.toFloat() / fullSpokenText.length.toFloat()).coerceIn(0.03f, 1f)
+    } else {
+        0f
+    }
+
+    val subjectKaraokeState = remember(karaokeState, cleanSubject, fullSpokenText, subjectOffset) {
         if (cleanSubject.isBlank() || karaokeState.text != fullSpokenText) {
             KaraokeState()
         } else {
-            val subjectOffset = MainViewModel.SUBJECT_PREFIX.length
             val start = karaokeState.highlightStart - subjectOffset
             val end = karaokeState.highlightEnd - subjectOffset
             if (karaokeState.isSpeaking && start >= 0 && end <= cleanSubject.length && start < end) {
@@ -82,13 +100,10 @@ fun KaraokeTextCard(
         }
     }
 
-    val bodyKaraokeState = remember(karaokeState, text, cleanSubject, fullSpokenText) {
+    val bodyKaraokeState = remember(karaokeState, text, cleanSubject, fullSpokenText, bodyOffset) {
         if (karaokeState.text == text) {
             karaokeState
         } else if (cleanSubject.isNotBlank() && karaokeState.text == fullSpokenText) {
-            val bodyOffset = MainViewModel.SUBJECT_PREFIX.length +
-                cleanSubject.length +
-                MainViewModel.SUBJECT_BODY_SEPARATOR.length
             val start = karaokeState.highlightStart - bodyOffset
             val end = karaokeState.highlightEnd - bodyOffset
             if (karaokeState.isSpeaking && start >= 0 && end <= text.length && start < end) {
@@ -111,91 +126,128 @@ fun KaraokeTextCard(
         shadowElevation = 2.dp,
         modifier = modifier.fillMaxWidth()
     ) {
-        Column(
-            modifier = Modifier.padding(horizontal = 20.dp, vertical = 20.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
-        ) {
-            if (language != null || onNewMessage != null) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+        Column(modifier = Modifier.fillMaxWidth()) {
+            // Discrète barre d'avancement en haut de la feuille pendant la lecture
+            if (isReading) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(4.dp)
+                        .background(MonAssistantColors.EmeraldSoft)
                 ) {
-                    if (language != null) {
-                        Text(
-                            text = if (isReading) "Je lis · ${language.displayName}" else language.displayName,
-                            fontSize = 16.sp,
-                            lineHeight = 22.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = if (isReading) MonAssistantColors.EmeraldInk else MonAssistantColors.InkMuted
-                        )
-                    }
-                    if (onNewMessage != null) {
-                        Surface(
-                            onClick = onNewMessage,
-                            color = MonAssistantColors.WarmPaper,
-                            contentColor = MonAssistantColors.EmeraldInk,
-                            shape = RoundedCornerShape(999.dp),
-                            border = BorderStroke(1.dp, MonAssistantColors.WarmBorder)
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Add,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Text(
-                                    text = "Nouveau",
-                                    fontSize = 15.sp,
-                                    lineHeight = 20.sp,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            if (cleanSubject.isNotBlank()) {
-                // L'icône est sur la ligne du libellé : l'objet garde toute la largeur de la feuille.
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            text = "Objet",
-                            fontSize = 16.sp,
-                            lineHeight = 22.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MonAssistantColors.InkMuted,
-                            modifier = Modifier.weight(1f)
-                        )
-                        if (onCopySubject != null) {
-                            IconButton(
-                                onClick = { onCopySubject(cleanSubject) },
-                                modifier = Modifier.size(52.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.ContentCopy,
-                                    contentDescription = "Copier l'objet",
-                                    tint = MonAssistantColors.DeepEmerald,
-                                    modifier = Modifier.size(24.dp)
-                                )
-                            }
-                        }
-                    }
-                    KaraokeText(
-                        text = cleanSubject,
-                        karaokeState = subjectKaraokeState,
-                        style = MonAssistantTextStyles.DraftSubject
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(readingProgress)
+                            .height(4.dp)
+                            .clip(RoundedCornerShape(topEnd = 4.dp, bottomEnd = 4.dp))
+                            .background(MonAssistantColors.DeepEmerald)
                     )
                 }
-                HorizontalDivider(color = MonAssistantColors.WarmBorder)
             }
 
-            KaraokeText(text = text, karaokeState = bodyKaraokeState)
+            Column(
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 20.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                if (language != null || onNewMessage != null) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        if (language != null) {
+                            Text(
+                                text = if (isReading) "Je lis · ${language.displayName}" else language.displayName,
+                                fontSize = 16.sp,
+                                lineHeight = 22.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (isReading) MonAssistantColors.EmeraldInk else MonAssistantColors.InkMuted
+                            )
+                        }
+                        if (onNewMessage != null) {
+                            Surface(
+                                onClick = onNewMessage,
+                                color = MonAssistantColors.WarmPaper,
+                                contentColor = MonAssistantColors.EmeraldInk,
+                                shape = RoundedCornerShape(999.dp),
+                                border = BorderStroke(1.dp, MonAssistantColors.WarmBorder)
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Add,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Text(
+                                        text = "Nouveau",
+                                        fontSize = 15.sp,
+                                        lineHeight = 20.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (cleanSubject.isNotBlank()) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = "Objet",
+                                fontSize = 16.sp,
+                                lineHeight = 22.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MonAssistantColors.InkMuted,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (onCopySubject != null) {
+                                IconButton(
+                                    onClick = { onCopySubject(cleanSubject) },
+                                    modifier = Modifier.size(52.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.ContentCopy,
+                                        contentDescription = "Copier l'objet",
+                                        tint = MonAssistantColors.DeepEmerald,
+                                        modifier = Modifier.size(24.dp)
+                                    )
+                                }
+                            }
+                        }
+                        KaraokeText(
+                            text = cleanSubject,
+                            karaokeState = subjectKaraokeState,
+                            style = MonAssistantTextStyles.DraftSubject,
+                            onTapLocalOffset = onTapCharOffset?.let { handler ->
+                                { localIdx -> handler(subjectOffset + localIdx) }
+                            }
+                        )
+                    }
+                    HorizontalDivider(color = MonAssistantColors.WarmBorder)
+                }
+
+                KaraokeText(
+                    text = text,
+                    karaokeState = bodyKaraokeState,
+                    onTapLocalOffset = onTapCharOffset?.let { handler ->
+                        { localIdx -> handler(bodyOffset + localIdx) }
+                    }
+                )
+
+                if (onTapCharOffset != null) {
+                    Text(
+                        text = "Touche un mot pour écouter à partir de là",
+                        fontSize = 14.sp,
+                        lineHeight = 20.sp,
+                        color = MonAssistantColors.InkMuted
+                    )
+                }
+            }
         }
     }
 }
@@ -216,7 +268,8 @@ internal fun activeKaraokeRange(state: KaraokeState, text: String): TextRange? {
 private fun KaraokeText(
     text: String,
     karaokeState: KaraokeState,
-    style: TextStyle = MonAssistantTextStyles.DraftBody
+    style: TextStyle = MonAssistantTextStyles.DraftBody,
+    onTapLocalOffset: ((Int) -> Unit)? = null
 ) {
     var layout by remember(text) { mutableStateOf<TextLayoutResult?>(null) }
     val requester = remember { BringIntoViewRequester() }
@@ -228,7 +281,6 @@ private fun KaraokeText(
         null
     }
 
-    // Suit la lecture ligne par ligne, avec une ligne d'avance pour que l'œil arrive avant la voix.
     LaunchedEffect(activeLine, currentLayout) {
         if (activeLine == null || currentLayout == null) return@LaunchedEffect
         val firstLine = (activeLine - 1).coerceAtLeast(0)
@@ -243,6 +295,18 @@ private fun KaraokeText(
         )
     }
 
+    val tapModifier = if (onTapLocalOffset != null) {
+        Modifier.pointerInput(text, onTapLocalOffset) {
+            detectTapGestures { tapPos ->
+                val measured = layout ?: return@detectTapGestures
+                val offset = measured.getOffsetForPosition(tapPos)
+                onTapLocalOffset(offset.coerceIn(0, (text.length - 1).coerceAtLeast(0)))
+            }
+        }
+    } else {
+        Modifier
+    }
+
     Text(
         text = text,
         style = style,
@@ -250,6 +314,7 @@ private fun KaraokeText(
         onTextLayout = { layout = it },
         modifier = Modifier
             .fillMaxWidth()
+            .then(tapModifier)
             .bringIntoViewRequester(requester)
             .drawBehind {
                 val measured = layout ?: return@drawBehind

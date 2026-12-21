@@ -13,6 +13,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -32,6 +33,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Chat
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
@@ -43,6 +45,9 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.Translate
+import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -71,7 +76,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import ch.monassistant.core.model.DraftLanguage
 import ch.monassistant.core.model.DraftMessage
+import ch.monassistant.core.model.QuickRewriteAction
 import ch.monassistant.core.model.ScreenContextSnapshot
 import ch.monassistant.core.model.VoiceSessionState
 import ch.monassistant.ui.AssistantScreenMode
@@ -98,6 +105,9 @@ fun AssistantMainScreen(
     onStopVoiceSession: () -> Unit,
     onDismissContext: () -> Unit,
     onToggleKaraokePlayback: () -> Unit,
+    onSpeakDraftFromOffset: (Int) -> Unit = {},
+    onQuickRewrite: (QuickRewriteAction) -> Unit = {},
+    onDraftUsed: () -> Unit = {},
     onInsertDraft: () -> Unit,
     onModifyDraftByVoice: () -> Unit,
     onNewMessage: () -> Unit = {},
@@ -171,6 +181,21 @@ fun AssistantMainScreen(
                     contextSnapshot = state.activeContext,
                     onDismiss = onDismissContext
                 )
+            } else if (
+                state.profile.enzoSetupCompleted &&
+                (!state.permissions.hasOverlay || !state.permissions.hasAccessibility)
+            ) {
+                BubbleHealthBanner(
+                    missingAccessibility = !state.permissions.hasAccessibility,
+                    onFix = {
+                        val intent = if (!state.permissions.hasAccessibility) {
+                            PermissionChecker.accessibilitySettingsIntent()
+                        } else {
+                            PermissionChecker.overlaySettingsIntent(context)
+                        }
+                        runCatching { context.startActivity(intent) }
+                    }
+                )
             }
 
             val draft = state.currentDraft
@@ -184,10 +209,16 @@ fun AssistantMainScreen(
                     },
                     onCopyBody = {
                         copyTextToClipboard(context, buildCopyText(draft))
+                        onDraftUsed()
                         onShowFeedback("Message copié !", false)
                     },
-                    onShare = { shareDraftIntent(context, draft) },
+                    onShare = {
+                        onDraftUsed()
+                        shareDraftIntent(context, draft)
+                    },
                     onToggleKaraoke = onToggleKaraokePlayback,
+                    onSpeakDraftFromOffset = onSpeakDraftFromOffset,
+                    onQuickRewrite = onQuickRewrite,
                     onInsertDraft = onInsertDraft,
                     onModifyByVoice = { withMicPermission(true) },
                     onNewMessage = onNewMessage,
@@ -365,15 +396,16 @@ private fun ConversationContent(
         }
 
         if (isStopped) {
-            val isError = state.sessionState == VoiceSessionState.ERROR
-            AssistantButton(
-                text = if (isError) "Réessayer" else "Parler",
-                onClick = onStart,
-                icon = if (isError) Icons.Rounded.Refresh else Icons.Rounded.Mic,
-                minHeight = 72.dp,
-                textStyle = MonAssistantTextStyles.BigButtonLabel,
-                modifier = Modifier.fillMaxWidth()
-            )
+            if (state.sessionState == VoiceSessionState.ERROR) {
+                AssistantButton(
+                    text = "Réessayer",
+                    onClick = onStart,
+                    icon = Icons.Rounded.Refresh,
+                    minHeight = 72.dp,
+                    textStyle = MonAssistantTextStyles.BigButtonLabel,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
         } else {
             val isPaused = state.sessionState == VoiceSessionState.PAUSED
             AdaptiveButtonRow {
@@ -495,6 +527,59 @@ private fun NoticeText(text: String) {
     )
 }
 
+@Composable
+private fun BubbleHealthBanner(
+    missingAccessibility: Boolean,
+    onFix: () -> Unit
+) {
+    Surface(
+        color = MonAssistantColors.TerracottaSoft,
+        contentColor = MonAssistantColors.TerracottaInk,
+        shape = RoundedCornerShape(18.dp),
+        border = BorderStroke(1.2.dp, MonAssistantColors.Terracotta),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.WarningAmber,
+                contentDescription = null,
+                tint = MonAssistantColors.TerracottaInk,
+                modifier = Modifier.size(24.dp)
+            )
+            Text(
+                text = if (missingAccessibility) {
+                    "La petite bulle a été mise en pause par le téléphone."
+                } else {
+                    "La petite bulle n'est plus autorisée par-dessus les applis."
+                },
+                fontSize = 15.sp,
+                lineHeight = 20.sp,
+                fontWeight = FontWeight.Medium,
+                modifier = Modifier.weight(1f)
+            )
+            Surface(
+                onClick = onFix,
+                color = MonAssistantColors.DeepEmerald,
+                contentColor = MonAssistantColors.CrispWhite,
+                shape = RoundedCornerShape(999.dp)
+            ) {
+                Text(
+                    text = "Réactiver",
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                )
+            }
+        }
+    }
+}
+
 // --- Relecture Karaoké ---
 
 @Composable
@@ -505,6 +590,8 @@ private fun DraftReviewContent(
     onCopyBody: () -> Unit,
     onShare: () -> Unit,
     onToggleKaraoke: () -> Unit,
+    onSpeakDraftFromOffset: (Int) -> Unit,
+    onQuickRewrite: (QuickRewriteAction) -> Unit,
     onInsertDraft: () -> Unit,
     onModifyByVoice: () -> Unit,
     onNewMessage: () -> Unit,
@@ -610,14 +697,28 @@ private fun DraftReviewContent(
                         subject = draft.subject,
                         onCopySubject = onCopySubject,
                         onNewMessage = null,
+                        onTapCharOffset = onSpeakDraftFromOffset,
                         // Laisse la place à l'ombre de la feuille.
                         modifier = Modifier.padding(horizontal = 2.dp, vertical = 2.dp)
                     )
                     if (isTight) {
+                        QuickRewriteChipsRow(
+                            language = draft.language,
+                            rewritingAction = state.rewritingAction,
+                            onSelect = onQuickRewrite
+                        )
                         modifyButton()
                         if (canInsert) copyButton(AssistantButtonRole.OUTLINE) else shareButton()
                     }
                 }
+            }
+
+            if (!isTight) {
+                QuickRewriteChipsRow(
+                    language = draft.language,
+                    rewritingAction = state.rewritingAction,
+                    onSelect = onQuickRewrite
+                )
             }
 
             state.insertionFeedback?.let { message ->
@@ -660,12 +761,81 @@ private fun DraftReviewContent(
     }
 }
 
+@Composable
+private fun QuickRewriteChipsRow(
+    language: DraftLanguage,
+    rewritingAction: QuickRewriteAction?,
+    onSelect: (QuickRewriteAction) -> Unit
+) {
+    val translateAction = if (language == DraftLanguage.PORTUGUESE) {
+        QuickRewriteAction.TO_FRENCH
+    } else {
+        QuickRewriteAction.TO_PORTUGUESE
+    }
+    val actions = listOf(
+        QuickRewriteAction.SHORTER,
+        QuickRewriteAction.MORE_POLITE,
+        translateAction
+    )
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        actions.forEach { action ->
+            val isBusy = rewritingAction == action
+            val isAnyBusy = rewritingAction != null
+            val isTranslate = action == QuickRewriteAction.TO_PORTUGUESE || action == QuickRewriteAction.TO_FRENCH
+            Surface(
+                onClick = { if (!isAnyBusy) onSelect(action) },
+                enabled = !isAnyBusy,
+                color = if (isBusy) MonAssistantColors.EmeraldSoft else MonAssistantColors.CrispWhite,
+                contentColor = MonAssistantColors.EmeraldInk,
+                shape = RoundedCornerShape(999.dp),
+                border = BorderStroke(
+                    width = if (isBusy) 1.5.dp else 1.dp,
+                    color = if (isBusy) MonAssistantColors.DeepEmerald else MonAssistantColors.WarmBorder
+                )
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (isBusy) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = MonAssistantColors.DeepEmerald
+                        )
+                    } else {
+                        Icon(
+                            imageVector = if (isTranslate) Icons.Rounded.Translate else Icons.Rounded.AutoAwesome,
+                            contentDescription = null,
+                            tint = MonAssistantColors.DeepEmerald,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                    Text(
+                        text = action.labelFr,
+                        fontSize = 15.sp,
+                        lineHeight = 20.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+        }
+    }
+}
+
 private fun statusHeadline(state: MainUiState): String {
     if (state.webVerificationQuery != null) {
         return "Je vérifie sur internet..."
     }
     return when (state.sessionState) {
-        VoiceSessionState.IDLE -> "Appuie sur Parler"
+        VoiceSessionState.IDLE -> "Touche le micro pour parler"
         VoiceSessionState.CONNECTING -> "Je me connecte..."
         VoiceSessionState.LISTENING -> "Je t'écoute..."
         VoiceSessionState.THINKING -> "Je réfléchis..."

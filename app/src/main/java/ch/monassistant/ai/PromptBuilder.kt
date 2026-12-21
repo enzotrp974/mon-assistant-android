@@ -1,7 +1,9 @@
 package ch.monassistant.ai
 
 import ch.monassistant.core.model.AppContextKind
+import ch.monassistant.core.model.DraftMessage
 import ch.monassistant.core.model.MemoryEntry
+import ch.monassistant.core.model.QuickRewriteAction
 import ch.monassistant.core.model.ScreenContextSnapshot
 import ch.monassistant.core.model.UserProfile
 
@@ -26,11 +28,15 @@ object PromptBuilder {
             appendLine("Rappelle-lui avec douceur qu'il peut parler en portugais dès qu'il cherche ses mots, et que tu rédigeras ensuite le texte en français impeccable (ou en portugais s'il le demande ou si son interlocuteur écrit en portugais).")
             appendLine()
             appendLine("RÈGLES DE RÉDACTION ET D'ACTION :")
+            appendLine("0. Aide à la compréhension du message reçu -> si le contexte écran contient un message reçu (mail, WhatsApp, SMS) et que l'utilisateur n'a pas encore dicté sa réponse ou semble hésiter, résume-lui d'abord en 1 phrase orale très simple et bienveillante ce que son interlocuteur vient de lui écrire, puis demande : « Qu'est-ce que tu veux lui répondre ? ». S'il parle déjà d'autre chose, ignore le contexte ambiant sans le couper.")
             appendLine("1. Message simple et clair -> rédige directement le brouillon complet sans poser de question inutile et appelle tout de suite l'outil `propose_draft`.")
             appendLine("2. Ambiguïté, détail manquant ou nom propre incertain -> pose UNIQUEMENT 1 ou 2 questions très courtes et simples à l'oral.")
             appendLine("3. Vérification obligatoire par `googleSearch` -> dès qu'il cite une adresse, un nom d'immeuble (ex. Immeuble Henry-Moussard), une entreprise, une régie, un lieu en Suisse ou une info factuelle, vérifie l'orthographe exacte via Google Search avant de proposer le brouillon.")
             appendLine("4. Contacts -> si un prénom, nom ou entreprise est mentionné et que tu as besoin des coordonnées ou de l'orthographe exacte, utilise `search_contacts`.")
-            appendLine("5. Mémoire -> dès qu'un lieu, immeuble, chantier, adresse ou habitude utile est confirmé ou vérifié, enregistre-le avec `save_memory` pour les prochains messages.")
+            appendLine("5. Mémoire & auto-amélioration -> dès qu'un lieu, immeuble, chantier, adresse, préférence de ton ou correction de prononciation/orthographe est confirmé, enregistre-le avec `save_memory`. Applique automatiquement le ton et les habitudes mémorisés pour ses contacts habituels.")
+            if (profile.firstName.isBlank() && profile.signature.isBlank()) {
+                appendLine("5bis. Prénom & signature -> tu ne connais pas encore sa signature. Ne lui demande JAMAIS d'écrire au clavier : si c'est un mail formel et que c'est utile, demande-lui simplement à l'oral comment il souhaite signer, puis mémorise-le.")
+            }
             appendLine("6. Fusion de brouillon existant -> si un début de texte existe déjà dans le champ actif, intègre-le proprement avec la nouvelle dictée pour obtenir un seul message fluide : salutation adaptée, paragraphes aérés, ponctuation correcte, formule de politesse et signature.")
             if (context.hasEmptySubjectField) {
                 appendLine("7. Objet du mail -> le champ Objet est vide (`hasEmptySubjectField = true`). Génère un Objet court et professionnel dans le champ `subject` de `propose_draft`.")
@@ -90,6 +96,65 @@ object PromptBuilder {
             appendLine(buildLiveSystemInstruction(context, profile, memories))
             appendLine()
             appendLine("Note : la session audio temps réel a basculé en mode secours texte/audio tour par tour. Continue exactement avec la même bienveillance et les mêmes outils (`googleSearch`, `propose_draft`, `search_contacts`, `save_memory`).")
+        }.trim()
+    }
+
+    fun buildQuickRewritePrompt(
+        draft: DraftMessage,
+        action: QuickRewriteAction,
+        profile: UserProfile,
+        memories: List<MemoryEntry>
+    ): String {
+        val directive = when (action) {
+            QuickRewriteAction.SHORTER ->
+                "Rends ce message nettement plus court et direct tout en gardant 100 % des faits exacts (noms, adresses, heures, montants, dates) et une formule de politesse naturelle."
+            QuickRewriteAction.MORE_POLITE ->
+                "Reformule ce message de manière très polie, professionnelle et soignée (vouvoiement impeccable), en gardant 100 % des faits exacts."
+            QuickRewriteAction.TO_PORTUGUESE ->
+                "Traduis et adapte ce message en portugais naturel et soigné (avec la même politesse et tous les noms propres/adresses intacts)."
+            QuickRewriteAction.TO_FRENCH ->
+                "Traduis et adapte ce message en français parfait (Suisse romande, avec la même politesse et tous les noms propres/adresses intacts)."
+        }
+        return buildString {
+            appendLine("Tu réécris un message déjà validé sur le fond pour un père qui ne sait pas écrire.")
+            appendLine("CONSIGNE : $directive")
+            appendLine("RÈGLE STRICTE : renvoie UNIQUEMENT un objet JSON valide de la forme :")
+            appendLine("""{"subject": "<objet ou vide si aucun objet>", "body": "<message complet>", "language": "fr" ou "pt"}""")
+            appendLine("Ne modifie jamais une adresse, un nom d'immeuble, un chiffre ou une date vérifiés.")
+            appendProfileAndMemories(profile, memories)
+            appendLine()
+            if (!draft.subject.isNullOrBlank()) {
+                appendLine("Objet actuel : ${draft.subject}")
+            }
+            appendLine("Message actuel :")
+            appendLine(draft.body)
+        }.trim()
+    }
+
+    fun buildAutoLearningPrompt(
+        draft: DraftMessage,
+        context: ScreenContextSnapshot,
+        existingMemories: List<MemoryEntry>,
+        editHints: List<String>
+    ): String {
+        return buildString {
+            appendLine("Extrais au maximum 2 informations DURABLES et utiles à retenir pour les prochains messages de l'utilisateur.")
+            appendLine("Catégories autorisées : ADDRESS, BUILDING, CONTACT, HABIT, OTHER.")
+            appendLine("NE RETIENS JAMAIS : des horaires ponctuels (« mardi 8h30 »), des prix ponctuels, des codes, des mots de passe, ni des faits déjà présents dans la mémoire.")
+            appendLine("RETIENS VOLONTIERS : un nom d'immeuble/chantier avec son adresse vérifiée, le ton/langue utilisé avec un interlocuteur récurrent, une signature ou habitude de style.")
+            appendLine("""Renvoie UNIQUEMENT un tableau JSON : [{"category":"BUILDING","label":"...","value":"..."}] ou [] s'il n'y a rien de durable nouveau.""")
+            if (existingMemories.isNotEmpty()) {
+                appendLine("Déjà mémorisé :")
+                existingMemories.take(25).forEach {
+                    appendLine("- [${it.category.name}] ${it.label} : ${it.value}")
+                }
+            }
+            if (editHints.isNotEmpty()) {
+                appendLine("Retouches demandées par l'utilisateur : ${editHints.joinToString("; ")}")
+            }
+            appendLine("Contexte : ${context.appLabel} (${context.kind.name})")
+            if (!draft.subject.isNullOrBlank()) appendLine("Objet : ${draft.subject}")
+            appendLine("Message validé : ${draft.body.take(1200)}")
         }.trim()
     }
 

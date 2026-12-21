@@ -4,6 +4,7 @@ import ch.monassistant.audio.MediaAudioEngine
 import ch.monassistant.core.contracts.ContactsLookup
 import ch.monassistant.core.contracts.LiveAssistantSession
 import ch.monassistant.core.contracts.MemoryRepository
+import ch.monassistant.core.contracts.ModelSelfHealer
 import ch.monassistant.core.contracts.SecureKeyStore
 import ch.monassistant.core.model.AppContextKind
 import ch.monassistant.core.model.DraftLanguage
@@ -62,7 +63,8 @@ class GeminiLiveSession(
     private val contactsLookup: ContactsLookup,
     private val memoryRepository: MemoryRepository,
     private val audioEngine: MediaAudioEngine = MediaAudioEngine(),
-    private val httpClient: OkHttpClient = defaultOkHttpClient()
+    private val httpClient: OkHttpClient = defaultOkHttpClient(),
+    private val modelSelfHealer: ModelSelfHealer? = null
 ) : LiveAssistantSession {
 
     private val _stateFlow = MutableStateFlow(VoiceSessionState.IDLE)
@@ -82,6 +84,7 @@ class GeminiLiveSession(
     private val setupCompleted = AtomicBoolean(false)
     private val fallbackMode = AtomicBoolean(false)
     private val paused = AtomicBoolean(false)
+    private val liveModelHealAttempted = AtomicBoolean(false)
 
     private val restClient: OkHttpClient by lazy {
         httpClient.newBuilder()
@@ -154,6 +157,7 @@ class GeminiLiveSession(
         setupCompleted.set(false)
         fallbackMode.set(false)
         paused.set(false)
+        liveModelHealAttempted.set(false)
         pendingTextTurns.clear()
         clearTranscriptBuffers()
         resetFallbackState()
@@ -280,13 +284,13 @@ class GeminiLiveSession(
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                 if (active.get() && code != 1000 && this@GeminiLiveSession.webSocket === webSocket) {
-                    activateFallback("Connexion vocale interrompue, passage en mode secours.")
+                    handleLiveDisconnect(scope, webSocket, "$code $reason", "Connexion vocale interrompue, passage en mode secours.")
                 }
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 if (active.get() && code != 1000 && this@GeminiLiveSession.webSocket === webSocket) {
-                    activateFallback("Connexion vocale fermée, passage en mode secours.")
+                    handleLiveDisconnect(scope, webSocket, "$code $reason", "Connexion vocale fermée, passage en mode secours.")
                 }
             }
 
@@ -302,9 +306,44 @@ class GeminiLiveSession(
                     )
                     return
                 }
-                activateFallback("Connexion vocale indisponible, passage en mode secours.")
+                handleLiveDisconnect(
+                    scope,
+                    webSocket,
+                    "${code ?: ""} ${t.message.orEmpty()}",
+                    "Connexion vocale indisponible, passage en mode secours."
+                )
             }
         }
+    }
+
+    private fun handleLiveDisconnect(
+        scope: CoroutineScope,
+        failedSocket: WebSocket,
+        diagnosticReason: String,
+        fallbackMessage: String
+    ) {
+        val healer = modelSelfHealer
+        if (!setupCompleted.get() &&
+            healer != null &&
+            SelfHealingModelResolver.isRecoverableModelError(diagnosticReason) &&
+            liveModelHealAttempted.compareAndSet(false, true)
+        ) {
+            scope.launch {
+                val healed = runCatching { healer.healAfterModelError(diagnosticReason) }.getOrDefault(false)
+                if (healed && active.get() && !fallbackMode.get() && this@GeminiLiveSession.webSocket === failedSocket) {
+                    currentModelConfig = keyStore.getModelConfig()
+                    val wsRequest = Request.Builder()
+                        .url(LIVE_WS_ENDPOINT)
+                        .header("x-goog-api-key", currentApiKey)
+                        .build()
+                    this@GeminiLiveSession.webSocket = httpClient.newWebSocket(wsRequest, createWebSocketListener(scope))
+                } else {
+                    activateFallback(fallbackMessage)
+                }
+            }
+            return
+        }
+        activateFallback(fallbackMessage)
     }
 
     private fun handleRawServerMessage(

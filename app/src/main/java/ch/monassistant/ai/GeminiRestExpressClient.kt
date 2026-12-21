@@ -1,10 +1,15 @@
 package ch.monassistant.ai
 
 import ch.monassistant.core.contracts.ExpressAssistantClient
+import ch.monassistant.core.contracts.ModelSelfHealer
 import ch.monassistant.core.contracts.SecureKeyStore
+import ch.monassistant.core.model.DraftLanguage
+import ch.monassistant.core.model.DraftMessage
 import ch.monassistant.core.model.MemoryEntry
+import ch.monassistant.core.model.QuickRewriteAction
 import ch.monassistant.core.model.ScreenContextSnapshot
 import ch.monassistant.core.model.UserProfile
+import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -97,7 +102,8 @@ object WavEncoder {
  */
 class GeminiRestExpressClient(
     private val keyStore: SecureKeyStore,
-    private val httpClient: OkHttpClient = defaultOkHttpClient()
+    private val httpClient: OkHttpClient = defaultOkHttpClient(),
+    private val modelSelfHealer: ModelSelfHealer? = null
 ) : ExpressAssistantClient {
 
     override suspend fun transformAudio(
@@ -145,9 +151,33 @@ class GeminiRestExpressClient(
         return executeGenerateContent(systemInstruction, parts)
     }
 
+    override suspend fun rewriteDraft(
+        draft: DraftMessage,
+        action: QuickRewriteAction,
+        profile: UserProfile,
+        memories: List<MemoryEntry>
+    ): Result<DraftMessage> {
+        val prompt = PromptBuilder.buildQuickRewritePrompt(draft, action, profile, memories)
+        val parts = buildJsonArray {
+            add(buildJsonObject { put("text", prompt) })
+        }
+        val rawResult = executeGenerateContent(
+            systemInstruction = "Tu renvoies uniquement un objet JSON valide sans aucun texte autour.",
+            userParts = parts,
+            useGoogleSearch = false,
+            expectJson = true
+        )
+        return rawResult.mapCatching { rawText ->
+            parseRewrittenDraft(rawText, draft, action)
+        }
+    }
+
     private suspend fun executeGenerateContent(
         systemInstruction: String,
-        userParts: JsonArray
+        userParts: JsonArray,
+        useGoogleSearch: Boolean = true,
+        expectJson: Boolean = false,
+        allowModelHealRetry: Boolean = true
     ): Result<String> = withContext(Dispatchers.IO) {
         val apiKey = keyStore.getApiKey().trim()
         if (apiKey.isBlank()) {
@@ -172,13 +202,18 @@ class GeminiRestExpressClient(
                     put("parts", userParts)
                 })
             })
-            put("tools", buildJsonArray {
-                add(buildJsonObject {
-                    put("googleSearch", buildJsonObject {})
+            if (useGoogleSearch) {
+                put("tools", buildJsonArray {
+                    add(buildJsonObject {
+                        put("googleSearch", buildJsonObject {})
+                    })
                 })
-            })
+            }
             put("generationConfig", buildJsonObject {
                 put("temperature", 0.2)
+                if (expectJson) {
+                    put("responseMimeType", "application/json")
+                }
             })
         }
 
@@ -192,6 +227,18 @@ class GeminiRestExpressClient(
             httpClient.newCall(request).execute().use { response ->
                 val body = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
+                    if (allowModelHealRetry && (response.code == 404 || response.code == 400)) {
+                        val healed = modelSelfHealer?.healAfterModelError("${response.code} $body") == true
+                        if (healed) {
+                            return@withContext executeGenerateContent(
+                                systemInstruction = systemInstruction,
+                                userParts = userParts,
+                                useGoogleSearch = useGoogleSearch,
+                                expectJson = expectJson,
+                                allowModelHealRetry = false
+                            )
+                        }
+                    }
                     val msg = when (response.code) {
                         400, 401, 403 -> "Clé API Gemini invalide ou expirée (${response.code})."
                         429 -> "Limite de quota Gemini atteinte (429), réessaie dans un instant."
@@ -204,7 +251,7 @@ class GeminiRestExpressClient(
                 if (extracted.isBlank()) {
                     Result.failure(IllegalStateException("Je n'ai rien entendu de compréhensible, réessaie."))
                 } else {
-                    Result.success(cleanExpressOutput(extracted))
+                    Result.success(if (expectJson) extracted else cleanExpressOutput(extracted))
                 }
             }
         } catch (_: IOException) {
@@ -216,7 +263,42 @@ class GeminiRestExpressClient(
 
     companion object {
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
-        private val json = Json { ignoreUnknownKeys = true }
+        private val json = Json { ignoreUnknownKeys = true; isLenient = true }
+
+        internal fun parseRewrittenDraft(
+            rawText: String,
+            original: DraftMessage,
+            action: QuickRewriteAction
+        ): DraftMessage {
+            val cleaned = rawText.trim()
+                .removePrefix("```json")
+                .removePrefix("```")
+                .removeSuffix("```")
+                .trim()
+            val obj = runCatching { json.parseToJsonElement(cleaned).jsonObject }.getOrNull()
+            val newBody = (obj?.get("body") as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()
+                ?.takeIf { it.isNotBlank() }
+                ?: cleanExpressOutput(rawText).ifBlank { original.body }
+            val newSubjectRaw = (obj?.get("subject") as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()
+            val newSubject = when {
+                !newSubjectRaw.isNullOrBlank() -> newSubjectRaw
+                !original.subject.isNullOrBlank() -> original.subject
+                else -> null
+            }
+            val langRaw = (obj?.get("language") as? JsonPrimitive)?.takeIf { it.isString }?.content
+            val newLanguage = when (action) {
+                QuickRewriteAction.TO_PORTUGUESE -> DraftLanguage.PORTUGUESE
+                QuickRewriteAction.TO_FRENCH -> DraftLanguage.FRENCH
+                else -> if (!langRaw.isNullOrBlank()) DraftLanguage.fromCode(langRaw) else original.language
+            }
+            return original.copy(
+                id = UUID.randomUUID().toString(),
+                subject = newSubject,
+                body = newBody,
+                language = newLanguage,
+                createdAtMs = System.currentTimeMillis()
+            )
+        }
 
         fun extractCandidateText(rawJson: String): String {
             val root = runCatching { json.parseToJsonElement(rawJson).jsonObject }.getOrNull()

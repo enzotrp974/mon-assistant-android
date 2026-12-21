@@ -3,6 +3,8 @@ package ch.monassistant.ui.settings
 import android.Manifest
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -27,6 +29,7 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Refresh
@@ -65,6 +68,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import ch.monassistant.BuildConfig
 import ch.monassistant.core.model.GeminiModelConfig
 import ch.monassistant.core.model.MemoryCategory
 import ch.monassistant.core.model.MemoryEntry
@@ -96,7 +100,8 @@ fun HiddenSettingsSheet(
     onRefreshPermissions: (PermissionSnapshot) -> Unit,
     onResetDadOnboarding: () -> Unit,
     onReopenEnzoSetup: () -> Unit,
-    onPreviewKaraoke: () -> Unit
+    onPreviewKaraoke: () -> Unit,
+    onCheckAppUpdate: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -273,6 +278,12 @@ fun HiddenSettingsSheet(
 
             // Section 2: Models & Voice
             SettingsSectionCard(title = "Modèles Gemini & Voix") {
+                Text(
+                    text = "Auto-maintenance active : si un modèle évolue chez Google, l'app bascule toute seule.",
+                    color = MonAssistantColors.InkMuted,
+                    fontSize = 14.sp,
+                    lineHeight = 19.sp
+                )
                 OutlinedTextField(
                     value = liveModel,
                     onValueChange = { liveModel = it },
@@ -425,8 +436,9 @@ fun HiddenSettingsSheet(
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Column(modifier = Modifier.weight(1f)) {
+                                        val autoTag = if (entry.isAutoLearned) " · Auto" else ""
                                         Text(
-                                            text = "${entry.category.labelFr} · ${entry.label}",
+                                            text = "${entry.category.labelFr} · ${entry.label}$autoTag",
                                             fontWeight = FontWeight.Bold,
                                             fontSize = 16.sp,
                                             color = MonAssistantColors.DeepEmerald
@@ -490,8 +502,40 @@ fun HiddenSettingsSheet(
                 )
             }
 
-            // Section 6: Testing & Reset
-            SettingsSectionCard(title = "Zone test") {
+            // Section 6: Updates, Testing & Reset
+            SettingsSectionCard(title = "Maintenance & mises à jour (v${BuildConfig.VERSION_NAME})") {
+                AssistantButton(
+                    text = "Vérifier les mises à jour",
+                    onClick = onCheckAppUpdate,
+                    role = AssistantButtonRole.OUTLINE,
+                    icon = Icons.Rounded.Refresh,
+                    loading = state.isCheckingUpdate,
+                    minHeight = 52.dp,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                state.updateCheckResult?.let { update ->
+                    Text(
+                        text = update.message,
+                        color = if (update.hasUpdate) MonAssistantColors.EmeraldInk else MonAssistantColors.InkMuted,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 15.sp
+                    )
+                    if (update.hasUpdate && update.downloadUrl.isNotBlank()) {
+                        AssistantButton(
+                            text = "Télécharger ${update.latestVersion}",
+                            onClick = {
+                                runCatching {
+                                    context.startActivity(
+                                        Intent(Intent.ACTION_VIEW, Uri.parse(update.downloadUrl))
+                                    )
+                                }
+                            },
+                            icon = Icons.Rounded.Download,
+                            minHeight = 52.dp,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
                 AssistantButton(
                     text = "Rejouer l'accueil surprise de Papa",
                     onClick = onResetDadOnboarding,

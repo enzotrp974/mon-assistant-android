@@ -33,7 +33,9 @@ class AndroidKaraokeReader(
 ) : KaraokeReader {
 
     private data class SpeakRequest(
-        val text: String,
+        val fullText: String,
+        val spokenSubstring: String,
+        val startOffset: Int,
         val language: DraftLanguage,
         val rate: Float
     )
@@ -54,6 +56,7 @@ class AndroidKaraokeReader(
     private var pendingRequest: SpeakRequest? = null
     private var activeUtteranceId: String? = null
     private var activeText: String = ""
+    private var activeStartOffset: Int = 0
     private var activeLanguage: DraftLanguage = DraftLanguage.FRENCH
     private var activeSpans: List<WordSpan> = emptyList()
     private var activeSchedule: List<WordTiming> = emptyList()
@@ -125,8 +128,8 @@ class AndroidKaraokeReader(
                     isSpeaking = true,
                     text = text,
                     language = language,
-                    highlightStart = firstSpan?.start ?: -1,
-                    highlightEnd = firstSpan?.end ?: -1
+                    highlightStart = firstSpan?.let { it.start + activeStartOffset } ?: -1,
+                    highlightEnd = firstSpan?.let { it.end + activeStartOffset } ?: -1
                 )
             }
 
@@ -134,6 +137,7 @@ class AndroidKaraokeReader(
 
             if (schedule.isEmpty()) return
 
+            val offsetAtStart = synchronized(lock) { activeStartOffset }
             val newFallbackJob = scope.launch {
                 delay(RANGE_FALLBACK_TIMEOUT_MS)
 
@@ -167,8 +171,8 @@ class AndroidKaraokeReader(
                         isSpeaking = true,
                         text = text,
                         language = language,
-                        highlightStart = timing.span.start,
-                        highlightEnd = timing.span.end
+                        highlightStart = timing.span.start + offsetAtStart,
+                        highlightEnd = timing.span.end + offsetAtStart
                     )
                 }
             }
@@ -192,7 +196,7 @@ class AndroidKaraokeReader(
 
                 val snapped = KaraokeWordMapper.snapToWordBounds(
                     spans = activeSpans,
-                    textLength = activeText.length,
+                    textLength = activeText.length - activeStartOffset,
                     rawStart = start,
                     rawEnd = end
                 )
@@ -201,8 +205,8 @@ class AndroidKaraokeReader(
                         isSpeaking = true,
                         text = activeText,
                         language = activeLanguage,
-                        highlightStart = snapped.start,
-                        highlightEnd = snapped.end
+                        highlightStart = snapped.start + activeStartOffset,
+                        highlightEnd = snapped.end + activeStartOffset
                     )
                 }
             }
@@ -236,14 +240,24 @@ class AndroidKaraokeReader(
     }
 
     override fun speak(text: String, language: DraftLanguage, rate: Float) {
-        val cleanedText = text.trim()
+        speakFrom(text, startCharIndex = 0, language = language, rate = rate)
+    }
+
+    override fun speakFrom(fullText: String, startCharIndex: Int, language: DraftLanguage, rate: Float) {
+        val cleanedText = fullText.trim()
         if (cleanedText.isEmpty()) {
             stop()
             return
         }
 
+        val safeOffset = if (startCharIndex <= 0) {
+            0
+        } else {
+            KaraokeWordMapper.findWordStartForTap(cleanedText, startCharIndex).coerceIn(0, cleanedText.length - 1)
+        }
+        val spokenSubstring = cleanedText.substring(safeOffset)
         val clampedRate = rate.coerceIn(MIN_SPEECH_RATE, MAX_SPEECH_RATE)
-        val request = SpeakRequest(cleanedText, language, clampedRate)
+        val request = SpeakRequest(cleanedText, spokenSubstring, safeOffset, language, clampedRate)
 
         var readyEngine: TextToSpeech? = null
         var jobToCancel: Job? = null
@@ -253,9 +267,10 @@ class AndroidKaraokeReader(
             jobToCancel = fallbackJob
             fallbackJob = null
             activeText = cleanedText
+            activeStartOffset = safeOffset
             activeLanguage = language
-            activeSpans = KaraokeWordMapper.tokenize(cleanedText)
-            activeSchedule = KaraokeWordMapper.estimateSchedule(activeSpans, cleanedText, clampedRate)
+            activeSpans = KaraokeWordMapper.tokenize(spokenSubstring)
+            activeSchedule = KaraokeWordMapper.estimateSchedule(activeSpans, spokenSubstring, clampedRate)
 
             if (initFailed) {
                 activeUtteranceId = null
@@ -352,15 +367,16 @@ class AndroidKaraokeReader(
         synchronized(lock) {
             if (isShutdown || !isInitialized || tts == null) return
             activeUtteranceId = utteranceId
-            activeText = request.text
+            activeText = request.fullText
+            activeStartOffset = request.startOffset
             activeLanguage = request.language
-            activeSpans = KaraokeWordMapper.tokenize(request.text)
-            activeSchedule = KaraokeWordMapper.estimateSchedule(activeSpans, request.text, request.rate)
+            activeSpans = KaraokeWordMapper.tokenize(request.spokenSubstring)
+            activeSchedule = KaraokeWordMapper.estimateSchedule(activeSpans, request.spokenSubstring, request.rate)
             rangeReceivedForUtterance = false
             engine = tts
             _stateFlow.value = KaraokeState(
                 isSpeaking = true,
-                text = request.text,
+                text = request.fullText,
                 language = request.language
             )
         }
@@ -371,7 +387,7 @@ class AndroidKaraokeReader(
             selectBestVoice(currentEngine, request.language)
             currentEngine.setSpeechRate(request.rate)
             val result = currentEngine.speak(
-                request.text,
+                request.spokenSubstring,
                 TextToSpeech.QUEUE_FLUSH,
                 null,
                 utteranceId

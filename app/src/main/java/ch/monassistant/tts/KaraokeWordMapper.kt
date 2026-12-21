@@ -142,6 +142,17 @@ object KaraokeWordMapper {
     }
 
     /**
+     * Resolves a tapped character index to the exact start offset of the tapped word
+     * (for tap-to-read jumping inside KaraokeTextCard).
+     */
+    fun findWordStartForTap(text: String, tappedIndex: Int): Int {
+        if (text.isEmpty()) return 0
+        val clamped = tappedIndex.coerceIn(0, text.length - 1)
+        val snapped = snapToWordBounds(text, clamped, clamped + 1)
+        return snapped?.start ?: 0
+    }
+
+    /**
      * Estimates a word-by-word highlight schedule scaled by [speechRate] for TTS engines
      * that do not emit `onRangeStart`.
      */

@@ -30,6 +30,7 @@ private val Context.monAssistantDataStore: DataStore<Preferences> by preferences
 )
 
 const val MAX_RECENT_DRAFTS = 10
+const val MAX_MEMORY_ENTRIES = 40
 
 private val COMBINING_MARKS_REGEX = Regex("\\p{InCombiningDiacriticalMarks}+")
 private val NON_ALNUM_REGEX = Regex("[^\\p{L}\\p{Nd}]+")
@@ -83,13 +84,38 @@ fun upsertMemoryEntry(
     }
 
     val newestExisting = matching.maxByOrNull { it.updatedAtMs }
+    val mergedUsageCount = (matching.maxOfOrNull { it.usageCount } ?: 0) + 1
+    val anyManual = matching.any { !it.isAutoLearned } || !incoming.isAutoLearned
+
     val winner = if (newestExisting != null && incoming.updatedAtMs < newestExisting.updatedAtMs) {
-        newestExisting
+        newestExisting.copy(
+            usageCount = maxOf(newestExisting.usageCount, mergedUsageCount),
+            isAutoLearned = !anyManual
+        )
     } else {
-        incoming
+        incoming.copy(
+            usageCount = if (matching.isEmpty()) incoming.usageCount.coerceAtLeast(1) else mergedUsageCount,
+            isAutoLearned = !anyManual
+        )
     }
 
-    return (listOf(winner) + remaining).sortedByDescending { it.updatedAtMs }
+    val combined = (listOf(winner) + remaining).sortedWith(
+        compareByDescending<MemoryEntry> { !it.isAutoLearned }
+            .thenByDescending { it.usageCount }
+            .thenByDescending { it.updatedAtMs }
+    )
+
+    // Keep all manual entries intact; cap auto-learned entries so total never exceeds MAX_MEMORY_ENTRIES.
+    if (combined.size <= MAX_MEMORY_ENTRIES) {
+        return combined.sortedByDescending { it.updatedAtMs }
+    }
+    val manual = combined.filter { !it.isAutoLearned }
+    val autoBudget = (MAX_MEMORY_ENTRIES - manual.size).coerceAtLeast(0)
+    val keptAuto = combined.filter { it.isAutoLearned }
+        .sortedWith(compareByDescending<MemoryEntry> { it.usageCount }.thenByDescending { it.updatedAtMs })
+        .take(autoBudget)
+
+    return (manual + keptAuto).sortedByDescending { it.updatedAtMs }
 }
 
 /**

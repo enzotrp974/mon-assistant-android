@@ -1,9 +1,12 @@
 package ch.monassistant.ui
 
+import ch.monassistant.core.contracts.AutoLearner
+import ch.monassistant.core.contracts.ExpressAssistantClient
 import ch.monassistant.core.contracts.GeminiKeyValidator
 import ch.monassistant.core.contracts.KaraokeReader
 import ch.monassistant.core.contracts.LiveAssistantSession
 import ch.monassistant.core.contracts.MemoryRepository
+import ch.monassistant.core.contracts.ModelSelfHealer
 import ch.monassistant.core.contracts.ScreenContextProvider
 import ch.monassistant.core.contracts.SecureKeyStore
 import ch.monassistant.core.model.ApiKeyValidationResult
@@ -15,7 +18,9 @@ import ch.monassistant.core.model.InsertionResult
 import ch.monassistant.core.model.KaraokeState
 import ch.monassistant.core.model.MemoryEntry
 import ch.monassistant.core.model.PinnedInsertionTarget
+import ch.monassistant.core.model.QuickRewriteAction
 import ch.monassistant.core.model.ScreenContextSnapshot
+import ch.monassistant.core.model.UpdateCheckResult
 import ch.monassistant.core.model.UserProfile
 import ch.monassistant.core.model.VoiceSessionState
 import ch.monassistant.core.model.VoiceUiEvent
@@ -52,6 +57,9 @@ class MainViewModelTest {
     private lateinit var karaokeReader: FakeKaraokeReader
     private lateinit var liveSession: FakeLiveAssistantSession
     private lateinit var screenProvider: FakeScreenContextProvider
+    private lateinit var expressClient: FakeExpressClient
+    private lateinit var modelSelfHealer: FakeModelSelfHealer
+    private lateinit var autoLearner: FakeAutoLearner
 
     @Before
     fun setUp() {
@@ -62,6 +70,9 @@ class MainViewModelTest {
         karaokeReader = FakeKaraokeReader()
         liveSession = FakeLiveAssistantSession()
         screenProvider = FakeScreenContextProvider()
+        expressClient = FakeExpressClient()
+        modelSelfHealer = FakeModelSelfHealer()
+        autoLearner = FakeAutoLearner()
     }
 
     @After
@@ -76,7 +87,10 @@ class MainViewModelTest {
             keyValidator = keyValidator,
             karaokeReader = karaokeReader,
             liveSessionFactory = { liveSession },
-            screenProviderResolver = { screenProvider }
+            screenProviderResolver = { screenProvider },
+            expressClient = expressClient,
+            modelSelfHealer = modelSelfHealer,
+            autoLearner = autoLearner
         )
     }
 
@@ -445,6 +459,100 @@ class MainViewModelTest {
         assertTrue(liveSession.stoppedCount >= 1)
     }
 
+    @Test
+    fun `speakDraftFromCharOffset starts karaoke at exact tapped offset`() = runTest {
+        memoryRepo.seedProfile(
+            UserProfile(enzoSetupCompleted = true, dadOnboardingCompleted = true)
+        )
+        val vm = createViewModel()
+        advanceUntilIdle()
+
+        vm.loadDemoDraft()
+        advanceUntilIdle()
+        karaokeReader.speakFromCalls.clear()
+
+        vm.speakDraftFromCharOffset(24)
+        advanceUntilIdle()
+
+        assertEquals(1, karaokeReader.speakFromCalls.size)
+        assertEquals(24, karaokeReader.speakFromCalls.single().startCharIndex)
+    }
+
+    @Test
+    fun `quickRewriteDraft updates current draft and auto-reads when sound is on`() = runTest {
+        memoryRepo.seedProfile(
+            UserProfile(enzoSetupCompleted = true, dadOnboardingCompleted = true)
+        )
+        val vm = createViewModel()
+        advanceUntilIdle()
+
+        vm.loadDemoDraft()
+        advanceUntilIdle()
+        karaokeReader.speakCalls.clear()
+
+        expressClient.nextRewriteResult = Result.success(
+            DraftMessage(
+                id = "rewritten-1",
+                subject = "Commande Henry-Moussard",
+                body = "Bom dia, podem encomendar o material para o edifício Henry-Moussard.",
+                language = DraftLanguage.PORTUGUESE
+            )
+        )
+
+        vm.quickRewriteDraft(QuickRewriteAction.TO_PORTUGUESE)
+        advanceUntilIdle()
+
+        assertEquals(null, vm.uiState.value.rewritingAction)
+        assertEquals(DraftLanguage.PORTUGUESE, vm.uiState.value.currentDraft?.language)
+        assertEquals(1, karaokeReader.speakCalls.size)
+    }
+
+    @Test
+    fun `onDraftUsedByCopyOrShare triggers background auto-learning`() = runTest {
+        memoryRepo.seedProfile(
+            UserProfile(enzoSetupCompleted = true, dadOnboardingCompleted = true)
+        )
+        val vm = createViewModel()
+        advanceUntilIdle()
+
+        vm.startVoiceSession()
+        advanceUntilIdle()
+        liveSession.emitEvent(
+            VoiceUiEvent.DraftProposed(
+                DraftMessage(id = "d-learn", body = "Bonjour Madame, je passe mardi matin.", language = DraftLanguage.FRENCH)
+            )
+        )
+        advanceUntilIdle()
+
+        vm.onDraftUsedByCopyOrShare()
+        advanceUntilIdle()
+
+        assertEquals(1, autoLearner.calls)
+        assertEquals("d-learn", autoLearner.lastDraft?.id)
+    }
+
+    @Test
+    fun `checkForAppUpdate exposes update check result from ModelSelfHealer`() = runTest {
+        memoryRepo.seedProfile(
+            UserProfile(enzoSetupCompleted = true, dadOnboardingCompleted = true)
+        )
+        modelSelfHealer.nextUpdate = UpdateCheckResult(
+            hasUpdate = true,
+            latestVersion = "v2.1.0",
+            downloadUrl = "https://example.com/app.apk",
+            message = "Nouvelle version v2.1.0 disponible !"
+        )
+        val vm = createViewModel()
+        advanceUntilIdle()
+
+        vm.checkForAppUpdate()
+        advanceUntilIdle()
+
+        assertFalse(vm.uiState.value.isCheckingUpdate)
+        assertEquals(true, vm.uiState.value.updateCheckResult?.hasUpdate)
+        assertEquals("v2.1.0", vm.uiState.value.updateCheckResult?.latestVersion)
+    }
+
     // --- Fakes ---
 
     private class FakeSecureKeyStore(initialKey: String = "") : SecureKeyStore {
@@ -503,11 +611,13 @@ class MainViewModelTest {
 
     private class FakeKaraokeReader : KaraokeReader {
         data class SpeakCall(val text: String, val language: DraftLanguage, val rate: Float)
+        data class SpeakFromCall(val text: String, val startCharIndex: Int, val language: DraftLanguage, val rate: Float)
 
         private val _state = MutableStateFlow(KaraokeState())
         override val stateFlow: StateFlow<KaraokeState> = _state.asStateFlow()
 
         val speakCalls = mutableListOf<SpeakCall>()
+        val speakFromCalls = mutableListOf<SpeakFromCall>()
 
         override fun speak(text: String, language: DraftLanguage, rate: Float) {
             speakCalls.add(SpeakCall(text, language, rate))
@@ -520,12 +630,69 @@ class MainViewModelTest {
             )
         }
 
+        override fun speakFrom(fullText: String, startCharIndex: Int, language: DraftLanguage, rate: Float) {
+            speakFromCalls.add(SpeakFromCall(fullText, startCharIndex, language, rate))
+            _state.value = KaraokeState(
+                isSpeaking = true,
+                text = fullText,
+                language = language,
+                highlightStart = startCharIndex,
+                highlightEnd = (startCharIndex + 5).coerceAtMost(fullText.length)
+            )
+        }
+
         override fun stop() {
             _state.value = _state.value.copy(isSpeaking = false, highlightStart = -1, highlightEnd = -1)
         }
 
         override fun shutdown() {
             stop()
+        }
+    }
+
+    private class FakeExpressClient : ExpressAssistantClient {
+        var nextRewriteResult: Result<DraftMessage> = Result.failure(IllegalStateException("Not configured"))
+
+        override suspend fun transformAudio(
+            pcm16kBytes: ByteArray,
+            context: ScreenContextSnapshot,
+            profile: UserProfile,
+            memories: List<MemoryEntry>
+        ): Result<String> = Result.failure(UnsupportedOperationException())
+
+        override suspend fun transformText(
+            spokenText: String,
+            context: ScreenContextSnapshot,
+            profile: UserProfile,
+            memories: List<MemoryEntry>
+        ): Result<String> = Result.failure(UnsupportedOperationException())
+
+        override suspend fun rewriteDraft(
+            draft: DraftMessage,
+            action: QuickRewriteAction,
+            profile: UserProfile,
+            memories: List<MemoryEntry>
+        ): Result<DraftMessage> = nextRewriteResult
+    }
+
+    private class FakeModelSelfHealer : ModelSelfHealer {
+        var nextUpdate = UpdateCheckResult(hasUpdate = false, message = "Déjà à jour")
+        override suspend fun refreshIfStale(): Boolean = false
+        override suspend fun healAfterModelError(errorReason: String): Boolean = false
+        override suspend fun checkAppUpdate(currentVersionName: String): UpdateCheckResult = nextUpdate
+    }
+
+    private class FakeAutoLearner : AutoLearner {
+        var calls: Int = 0
+        var lastDraft: DraftMessage? = null
+        override fun learnInBackground(
+            validatedDraft: DraftMessage,
+            context: ScreenContextSnapshot,
+            profile: UserProfile,
+            editHints: List<String>
+        ) {
+            calls++
+            lastDraft = validatedDraft
         }
     }
 

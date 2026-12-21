@@ -2,10 +2,14 @@ package ch.monassistant.ui
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import ch.monassistant.BuildConfig
+import ch.monassistant.core.contracts.AutoLearner
+import ch.monassistant.core.contracts.ExpressAssistantClient
 import ch.monassistant.core.contracts.GeminiKeyValidator
 import ch.monassistant.core.contracts.KaraokeReader
 import ch.monassistant.core.contracts.LiveAssistantSession
 import ch.monassistant.core.contracts.MemoryRepository
+import ch.monassistant.core.contracts.ModelSelfHealer
 import ch.monassistant.core.contracts.ScreenContextProvider
 import ch.monassistant.core.contracts.SecureKeyStore
 import ch.monassistant.core.model.ApiKeyValidationResult
@@ -18,7 +22,9 @@ import ch.monassistant.core.model.KaraokeState
 import ch.monassistant.core.model.MemoryEntry
 import ch.monassistant.core.model.PermissionSnapshot
 import ch.monassistant.core.model.PinnedInsertionTarget
+import ch.monassistant.core.model.QuickRewriteAction
 import ch.monassistant.core.model.ScreenContextSnapshot
+import ch.monassistant.core.model.UpdateCheckResult
 import ch.monassistant.core.model.UserProfile
 import ch.monassistant.core.model.VoiceSessionState
 import ch.monassistant.core.model.VoiceUiEvent
@@ -68,6 +74,7 @@ data class MainUiState(
     val pinnedTarget: PinnedInsertionTarget? = null,
     val isContextDismissed: Boolean = false,
     val currentDraft: DraftMessage? = null,
+    val rewritingAction: QuickRewriteAction? = null,
     val karaokeState: KaraokeState = KaraokeState(),
     val insertionFeedback: String? = null,
     val isFeedbackWarning: Boolean = false,
@@ -75,7 +82,9 @@ data class MainUiState(
     val showRecentDrafts: Boolean = false,
     val shouldFinishToTargetApp: Boolean = false,
     val isDemoPreviewMode: Boolean = false,
-    val demoOnboardingCompleted: Boolean = false
+    val demoOnboardingCompleted: Boolean = false,
+    val isCheckingUpdate: Boolean = false,
+    val updateCheckResult: UpdateCheckResult? = null
 )
 
 class MainViewModel(
@@ -84,7 +93,10 @@ class MainViewModel(
     private val keyValidator: GeminiKeyValidator?,
     private val karaokeReader: KaraokeReader?,
     private val liveSessionFactory: (() -> LiveAssistantSession)?,
-    private val screenProviderResolver: () -> ScreenContextProvider
+    private val screenProviderResolver: () -> ScreenContextProvider,
+    private val expressClient: ExpressAssistantClient? = null,
+    private val modelSelfHealer: ModelSelfHealer? = null,
+    private val autoLearner: AutoLearner? = null
 ) : ViewModel() {
 
     constructor() : this(
@@ -93,7 +105,10 @@ class MainViewModel(
         keyValidator = MonAssistantRuntime.keyValidator,
         karaokeReader = MonAssistantRuntime.karaokeReader,
         liveSessionFactory = MonAssistantRuntime.liveSessionFactory,
-        screenProviderResolver = { MonAssistantRuntime.screenProvider() }
+        screenProviderResolver = { MonAssistantRuntime.screenProvider() },
+        expressClient = MonAssistantRuntime.expressClient,
+        modelSelfHealer = MonAssistantRuntime.modelSelfHealer,
+        autoLearner = MonAssistantRuntime.autoLearner
     )
 
     private val _uiState = MutableStateFlow(MainUiState())
@@ -104,6 +119,7 @@ class MainViewModel(
     private var pendingAutoStart: Boolean = false
     private var resumeMicAfterFallbackTts: Boolean = false
     private var wasKaraokeSpeaking: Boolean = false
+    private val sessionEditHints = mutableListOf<String>()
 
     init {
         val savedKey = keyStore?.getApiKey().orEmpty()
@@ -639,9 +655,11 @@ class MainViewModel(
     fun startNewMessage() {
         karaokeReader?.stop()
         stopVoiceSession()
+        sessionEditHints.clear()
         _uiState.update {
             it.copy(
                 currentDraft = null,
+                rewritingAction = null,
                 assistantMode = AssistantScreenMode.CONVERSATION,
                 sessionState = VoiceSessionState.IDLE,
                 lastUserTranscript = "",
@@ -687,6 +705,121 @@ class MainViewModel(
         }
     }
 
+    fun speakDraftFromCharOffset(charOffset: Int) {
+        val draft = _uiState.value.currentDraft ?: return
+        karaokeReader?.speakFrom(
+            fullText = buildDraftSpokenText(draft),
+            startCharIndex = charOffset.coerceAtLeast(0),
+            language = draft.language,
+            rate = _uiState.value.profile.preferredSpeechRate
+        )
+    }
+
+    fun quickRewriteDraft(action: QuickRewriteAction) {
+        val draft = _uiState.value.currentDraft ?: return
+        if (_uiState.value.rewritingAction != null) return
+
+        val hasKey = keyStore?.hasApiKey() == true || _uiState.value.hasSavedApiKey
+        val client = expressClient
+        if (!hasKey || client == null) {
+            _uiState.update {
+                it.copy(
+                    insertionFeedback = "Ajoute ta clé API Gemini pour utiliser les retouches rapides.",
+                    isFeedbackWarning = true
+                )
+            }
+            return
+        }
+
+        karaokeReader?.stop()
+        sessionEditHints.add(action.labelFr)
+        _uiState.update {
+            it.copy(
+                rewritingAction = action,
+                insertionFeedback = null,
+                isFeedbackWarning = false
+            )
+        }
+
+        viewModelScope.launch {
+            val stateNow = _uiState.value
+            val result = runCatching {
+                client.rewriteDraft(
+                    draft = draft,
+                    action = action,
+                    profile = stateNow.profile,
+                    memories = stateNow.memories
+                )
+            }.getOrElse { Result.failure(it) }
+
+            result.fold(
+                onSuccess = { rewritten ->
+                    val isDemo = draft.id == DEMO_DRAFT.id
+                    if (!isDemo) {
+                        runCatching { memoryRepository?.saveRecentDraft(rewritten) }
+                    }
+                    val updatedDrafts = if (isDemo) {
+                        _uiState.value.recentDrafts
+                    } else {
+                        (listOf(rewritten) + _uiState.value.recentDrafts.filterNot { it.id == rewritten.id }).take(10)
+                    }
+                    _uiState.update {
+                        it.copy(
+                            currentDraft = rewritten,
+                            recentDrafts = updatedDrafts,
+                            rewritingAction = null,
+                            insertionFeedback = null,
+                            isFeedbackWarning = false
+                        )
+                    }
+                    if (_uiState.value.isSoundEnabled) {
+                        karaokeReader?.speak(
+                            text = buildDraftSpokenText(rewritten),
+                            language = rewritten.language,
+                            rate = _uiState.value.profile.preferredSpeechRate
+                        )
+                    }
+                },
+                onFailure = { error ->
+                    _uiState.update {
+                        it.copy(
+                            rewritingAction = null,
+                            insertionFeedback = error.message ?: "Impossible de modifier le message pour le moment.",
+                            isFeedbackWarning = true
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    fun onDraftUsedByCopyOrShare() {
+        val draft = _uiState.value.currentDraft ?: return
+        triggerAutoLearning(draft)
+    }
+
+    private fun triggerAutoLearning(draft: DraftMessage) {
+        if (draft.id == DEMO_DRAFT.id) return
+        val stateNow = _uiState.value
+        autoLearner?.learnInBackground(
+            validatedDraft = draft,
+            context = stateNow.activeContext,
+            profile = stateNow.profile,
+            editHints = sessionEditHints.toList()
+        )
+    }
+
+    fun checkForAppUpdate(currentVersionName: String = BuildConfig.VERSION_NAME) {
+        val healer = modelSelfHealer ?: return
+        if (_uiState.value.isCheckingUpdate) return
+        _uiState.update { it.copy(isCheckingUpdate = true, updateCheckResult = null) }
+        viewModelScope.launch {
+            val res = runCatching { healer.checkAppUpdate(currentVersionName) }
+                .getOrDefault(UpdateCheckResult(hasUpdate = false, message = "Vérification impossible."))
+            _uiState.update { it.copy(isCheckingUpdate = false, updateCheckResult = res) }
+        }
+    }
+
     fun openDraftReviewIfAvailable() {
         if (_uiState.value.currentDraft == null) return
         stopVoiceSession()
@@ -710,6 +843,7 @@ class MainViewModel(
             when (result) {
                 InsertionResult.INSERTED_DIRECTLY,
                 InsertionResult.INSERTED_VIA_PASTE -> {
+                    triggerAutoLearning(draft)
                     _uiState.update {
                         it.copy(
                             insertionFeedback = "Texte collé !",
@@ -749,6 +883,7 @@ class MainViewModel(
             when (result) {
                 InsertionResult.INSERTED_DIRECTLY,
                 InsertionResult.INSERTED_VIA_PASTE -> {
+                    triggerAutoLearning(draft)
                     _uiState.update {
                         it.copy(
                             insertionFeedback = "Texte collé !",

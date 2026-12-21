@@ -1,11 +1,13 @@
 package ch.monassistant.core.runtime
 
+import ch.monassistant.core.contracts.AutoLearner
 import ch.monassistant.core.contracts.ContactsLookup
 import ch.monassistant.core.contracts.ExpressAssistantClient
 import ch.monassistant.core.contracts.GeminiKeyValidator
 import ch.monassistant.core.contracts.KaraokeReader
 import ch.monassistant.core.contracts.LiveAssistantSession
 import ch.monassistant.core.contracts.MemoryRepository
+import ch.monassistant.core.contracts.ModelSelfHealer
 import ch.monassistant.core.contracts.NotificationBuffer
 import ch.monassistant.core.contracts.ScreenContextProvider
 import ch.monassistant.core.contracts.SecureKeyStore
@@ -114,6 +116,12 @@ object MonAssistantRuntime {
 
     @Volatile
     var karaokeReader: KaraokeReader? = null
+
+    @Volatile
+    var modelSelfHealer: ModelSelfHealer? = null
+
+    @Volatile
+    var autoLearner: AutoLearner? = null
 
     val notificationBuffer: NotificationBuffer = InMemoryNotificationBuffer()
 

@@ -107,6 +107,9 @@ class MainActivity : ComponentActivity() {
                             onStopVoiceSession = viewModel::stopVoiceSession,
                             onDismissContext = viewModel::dismissContext,
                             onToggleKaraokePlayback = viewModel::toggleKaraokePlayback,
+                            onSpeakDraftFromOffset = viewModel::speakDraftFromCharOffset,
+                            onQuickRewrite = viewModel::quickRewriteDraft,
+                            onDraftUsed = viewModel::onDraftUsedByCopyOrShare,
                             onInsertDraft = { handleInsertCurrentDraft() },
                             onModifyDraftByVoice = viewModel::modifyDraftByVoice,
                             onNewMessage = viewModel::startNewMessage,
@@ -139,7 +142,8 @@ class MainActivity : ComponentActivity() {
                         onRefreshPermissions = viewModel::refreshPermissions,
                         onResetDadOnboarding = viewModel::resetDadOnboarding,
                         onReopenEnzoSetup = viewModel::reopenEnzoSetup,
-                        onPreviewKaraoke = viewModel::loadDemoDraft
+                        onPreviewKaraoke = viewModel::loadDemoDraft,
+                        onCheckAppUpdate = { viewModel.checkForAppUpdate(BuildConfig.VERSION_NAME) }
                     )
                 }
             }

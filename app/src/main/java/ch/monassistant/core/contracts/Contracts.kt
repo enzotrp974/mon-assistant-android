@@ -10,7 +10,9 @@ import ch.monassistant.core.model.KaraokeState
 import ch.monassistant.core.model.MemoryEntry
 import ch.monassistant.core.model.NotificationSnippet
 import ch.monassistant.core.model.PinnedInsertionTarget
+import ch.monassistant.core.model.QuickRewriteAction
 import ch.monassistant.core.model.ScreenContextSnapshot
+import ch.monassistant.core.model.UpdateCheckResult
 import ch.monassistant.core.model.UserProfile
 import ch.monassistant.core.model.VoiceSessionState
 import ch.monassistant.core.model.VoiceUiEvent
@@ -93,6 +95,13 @@ interface ExpressAssistantClient {
         profile: UserProfile,
         memories: List<MemoryEntry>
     ): Result<String>
+
+    suspend fun rewriteDraft(
+        draft: DraftMessage,
+        action: QuickRewriteAction,
+        profile: UserProfile,
+        memories: List<MemoryEntry>
+    ): Result<DraftMessage> = Result.failure(UnsupportedOperationException("Réécriture rapide indisponible"))
 }
 
 interface LiveAssistantSession {
@@ -121,6 +130,24 @@ interface GeminiKeyValidator {
 interface KaraokeReader {
     val stateFlow: StateFlow<KaraokeState>
     fun speak(text: String, language: DraftLanguage, rate: Float = 0.94f)
+    fun speakFrom(fullText: String, startCharIndex: Int, language: DraftLanguage, rate: Float = 0.94f) {
+        speak(fullText, language, rate)
+    }
     fun stop()
     fun shutdown()
+}
+
+interface ModelSelfHealer {
+    suspend fun refreshIfStale(): Boolean
+    suspend fun healAfterModelError(errorReason: String): Boolean
+    suspend fun checkAppUpdate(currentVersionName: String): UpdateCheckResult
+}
+
+interface AutoLearner {
+    fun learnInBackground(
+        validatedDraft: DraftMessage,
+        context: ScreenContextSnapshot,
+        profile: UserProfile,
+        editHints: List<String> = emptyList()
+    )
 }
