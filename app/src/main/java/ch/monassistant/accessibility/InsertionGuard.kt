@@ -3,10 +3,55 @@ package ch.monassistant.accessibility
 import ch.monassistant.core.model.PinnedInsertionTarget
 
 /**
- * Pure Kotlin safety checks for target verification, undo integrity, and long-draft preservation.
+ * Pure Kotlin safety checks for target verification, conversation fingerprinting,
+ * undo integrity, and long-draft preservation.
  */
 object InsertionGuard {
     const val LONG_DRAFT_THRESHOLD_CHARS = 12_000
+
+    private val genericNavLabels = setOf(
+        "retour",
+        "back",
+        "navigate up",
+        "revenir en haut",
+        "fermer",
+        "close",
+        "menu",
+        "plus d'options",
+        "more options",
+        "envoyer",
+        "send",
+        "rechercher",
+        "search",
+        "recherches récentes",
+        "recherches recentes",
+        "recent searches",
+        "objet",
+        "subject",
+        "à",
+        "to"
+    )
+
+    /**
+     * Computes a stable conversation/screen fingerprint from non-editable header texts,
+     * deliberately excluding editable fields (Search, Subject, Body) and generic nav buttons
+     * like "Retour"/"Back" so:
+     * 1) two different chats ("Paulo" vs "Régie") never collide on "Retour";
+     * 2) pasting into Subject or Search never mutates the fingerprint and never breaks Undo.
+     */
+    fun computeWindowFingerprint(nodes: List<ObservedNode>): String {
+        val headerLines = LinkedHashSet<String>()
+        for (node in nodes) {
+            if (node.isEditable || node.isPassword) continue
+            val candidate = node.text.trim().ifBlank { node.contentDescription.trim() }
+            if (candidate.length !in 2..64) continue
+            val lower = candidate.lowercase()
+            if (lower in genericNavLabels) continue
+            headerLines.add(candidate)
+            if (headerLines.size >= 3) break
+        }
+        return headerLines.joinToString("|")
+    }
 
     /**
      * Verifies the currently visible window & field still match the pinned target
@@ -64,8 +109,7 @@ object InsertionGuard {
 
     /**
      * Prevents destroying the tail of an unusually long pre-existing draft (> 12 000 chars)
-     * that exceeded prompt context limits: only replaces when proposed text preserves full length;
-     * otherwise appends cleanly.
+     * that exceeded prompt context limits: always appends cleanly so original tail is never lost.
      */
     fun resolveFinalTextToInsert(existingDraft: String, proposedBody: String): String {
         val cleanProposed = proposedBody.trim()
@@ -73,11 +117,6 @@ object InsertionGuard {
             return cleanProposed
         }
         if (cleanProposed.isBlank()) return existingDraft
-        if (cleanProposed.length >= existingDraft.length &&
-            cleanProposed.startsWith(existingDraft.take(200))
-        ) {
-            return cleanProposed
-        }
         return "${existingDraft.trimEnd()}\n\n$cleanProposed"
     }
 }

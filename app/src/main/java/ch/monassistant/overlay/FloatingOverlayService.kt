@@ -496,8 +496,12 @@ class FloatingOverlayService : Service() {
             undoTimeoutJob?.cancel()
             undoTimeoutJob = null
             serviceScope.launch {
-                MonAssistantRuntime.screenProvider().requestUndoLastInsert()
-                finishExpressToBubbleOrHidden()
+                val undone = MonAssistantRuntime.screenProvider().requestUndoLastInsert()
+                if (undone) {
+                    finishExpressToBubbleOrHidden()
+                } else {
+                    showTransientExpressMessage("Annulation impossible", 1_600L)
+                }
             }
         }
 

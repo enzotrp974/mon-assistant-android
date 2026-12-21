@@ -64,6 +64,10 @@ object NotificationFilter {
         Regex("""(?<![\p{L}\p{Nd}])${Regex.escape(kw)}(?![\p{L}\p{Nd}])""")
     }
 
+    private val bareOtpBodyRegex = Regex(
+        """^(?:\d{4,8}|\d{3}[\s-]\d{3}|\d{4}[\s-]\d{4}|\d{2}[\s-]\d{2}[\s-]\d{2})$"""
+    )
+
     fun shouldIgnoreNotification(
         packageName: String,
         sender: String,
@@ -71,6 +75,11 @@ object NotificationFilter {
     ): Boolean {
         if (packageName.isBlank()) return true
         if (SensitiveAppGuard.isSensitivePackage(packageName)) return true
+
+        val normalizedText = normalize(text)
+        if (bareOtpBodyRegex.matches(normalizedText)) {
+            return true
+        }
 
         val combined = normalize("$sender $text")
         if (combined.isBlank()) return true

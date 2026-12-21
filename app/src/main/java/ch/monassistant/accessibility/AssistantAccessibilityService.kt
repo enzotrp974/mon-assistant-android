@@ -144,7 +144,8 @@ class AssistantAccessibilityService : AccessibilityService(), ScreenContextProvi
         val fieldHintOrDesc = targetNode?.hintText?.toString()
             ?: targetNode?.contentDescription?.toString().orEmpty()
         val initialDraft = targetNode?.let(::readEffectiveNodeText).orEmpty()
-        val fingerprint = computeWindowFingerprint(snapshot.currentScreenText, snapshot.existingSubject)
+        val observedNodes = collectObservedNodes(root)
+        val fingerprint = InsertionGuard.computeWindowFingerprint(observedNodes)
 
         return PinnedInsertionTarget(
             packageName = targetPkg,
@@ -263,11 +264,10 @@ class AssistantAccessibilityService : AccessibilityService(), ScreenContextProvi
 
             val currentBodyText = readEffectiveNodeText(targetNode)
             val observedNow = collectObservedNodes(targetRoot)
-            val currentVisibleText = ScreenContextClassifier.extractVisibleText(observedNow)
             val currentSubjText = subjectNode?.let(::readEffectiveNodeText).orEmpty()
-            val currentFingerprint = computeWindowFingerprint(currentVisibleText, currentSubjText)
+            val currentFingerprint = InsertionGuard.computeWindowFingerprint(observedNow)
 
-            if (pinnedTarget != null && !InsertionGuard.isPinnedTargetStillValid(
+            if (!InsertionGuard.isPinnedTargetStillValid(
                     pinned = pinnedTarget,
                     currentPackage = targetPkg,
                     currentFieldViewId = targetNode.viewIdResourceName.orEmpty(),
@@ -339,9 +339,7 @@ class AssistantAccessibilityService : AccessibilityService(), ScreenContextProvi
 
             val currentText = readEffectiveNodeText(targetNode)
             val observedNow = collectObservedNodes(targetRoot)
-            val currentVisible = ScreenContextClassifier.extractVisibleText(observedNow)
-            val currentSubj = subjectNode?.let(::readEffectiveNodeText).orEmpty()
-            val currentFingerprint = computeWindowFingerprint(currentVisible, currentSubj)
+            val currentFingerprint = InsertionGuard.computeWindowFingerprint(observedNow)
 
             if (!InsertionGuard.canSafelyUndo(
                     recordPackage = record.packageName,
@@ -689,14 +687,6 @@ class AssistantAccessibilityService : AccessibilityService(), ScreenContextProvi
         runCatching {
             Toast.makeText(applicationContext, message, Toast.LENGTH_LONG).show()
         }
-    }
-
-    private fun computeWindowFingerprint(visibleText: String, existingSubject: String): String {
-        val header = visibleText.lineSequence()
-            .map { it.trim() }
-            .firstOrNull { it.length in 2..60 }
-            .orEmpty()
-        return "$header|${existingSubject.trim().take(60)}".trim('|')
     }
 
     private fun collectObservedNodes(root: AccessibilityNodeInfo): List<ObservedNode> {

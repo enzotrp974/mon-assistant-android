@@ -41,6 +41,13 @@ class CouncilRemediationGuardsTest {
         )
         assertTrue(
             NotificationFilter.shouldIgnoreNotification(
+                packageName = "com.samsung.android.messaging",
+                sender = "SMS",
+                text = "123 456"
+            )
+        )
+        assertTrue(
+            NotificationFilter.shouldIgnoreNotification(
                 packageName = "ch.twint.payment",
                 sender = "TWINT",
                 text = "Paiement reçu 40 CHF"
@@ -181,15 +188,51 @@ class CouncilRemediationGuardsTest {
     }
 
     @Test
-    fun `InsertionGuard preserves long draft tail even when AI returns matching prefix but truncated tail`() {
+    fun `computeWindowFingerprint ignores Retour buttons and editable fields so Subject and Search Undo always work`() {
+        val pauloNodes = listOf(
+            ObservedNode(contentDescription = "Retour", isEditable = false),
+            ObservedNode(text = "Paulo Silva", isEditable = false),
+            ObservedNode(text = "En ligne", isEditable = false),
+            ObservedNode(text = "Champ saisi", isEditable = true)
+        )
+        val regieNodes = listOf(
+            ObservedNode(contentDescription = "Retour", isEditable = false),
+            ObservedNode(text = "Régie Immo Genève", isEditable = false),
+            ObservedNode(text = "Champ saisi", isEditable = true)
+        )
+        val fpPaulo = InsertionGuard.computeWindowFingerprint(pauloNodes)
+        val fpRegie = InsertionGuard.computeWindowFingerprint(regieNodes)
+        assertTrue(fpPaulo.contains("Paulo Silva"))
+        assertTrue(fpRegie.contains("Régie Immo Genève"))
+        assertFalse(fpPaulo == fpRegie)
+
+        // Pasting into Subject or Search editable field does NOT change the fingerprint -> Undo stays valid!
+        val beforeSubjectPaste = listOf(
+            ObservedNode(contentDescription = "Retour", isEditable = false),
+            ObservedNode(text = "Nouveau message", isEditable = false),
+            ObservedNode(text = "", viewIdResourceName = "com.google.android.gm:id/subject", isEditable = true)
+        )
+        val afterSubjectPaste = listOf(
+            ObservedNode(contentDescription = "Retour", isEditable = false),
+            ObservedNode(text = "Nouveau message", isEditable = false),
+            ObservedNode(text = "Devis cuisine", viewIdResourceName = "com.google.android.gm:id/subject", isEditable = true)
+        )
+        assertEquals(
+            InsertionGuard.computeWindowFingerprint(beforeSubjectPaste),
+            InsertionGuard.computeWindowFingerprint(afterSubjectPaste)
+        )
+    }
+
+    @Test
+    fun `InsertionGuard preserves long draft tail even when AI returns equal length with matching prefix`() {
         val longDraft = "Debut identique du tres long mail professionnel. " +
             "A".repeat(InsertionGuard.LONG_DRAFT_THRESHOLD_CHARS + 50) +
             " FIN_A_NE_JAMAIS_PERDRE"
-        val truncatedProposal = longDraft.take(3_000) + "\nMerci beaucoup."
+        val sameLenRewritten = longDraft.take(300) + "B".repeat(longDraft.length - 300)
 
-        val result = InsertionGuard.resolveFinalTextToInsert(longDraft, truncatedProposal)
+        val result = InsertionGuard.resolveFinalTextToInsert(longDraft, sameLenRewritten)
         assertTrue(result.contains("FIN_A_NE_JAMAIS_PERDRE"))
-        assertTrue(result.endsWith("Merci beaucoup."))
+        assertTrue(result.endsWith(sameLenRewritten))
 
         assertEquals(
             "Bonjour Madame, merci.",
