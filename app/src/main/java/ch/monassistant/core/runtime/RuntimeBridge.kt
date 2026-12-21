@@ -11,15 +11,19 @@ import ch.monassistant.core.contracts.ScreenContextProvider
 import ch.monassistant.core.contracts.SecureKeyStore
 import ch.monassistant.core.model.InsertionResult
 import ch.monassistant.core.model.NotificationSnippet
+import ch.monassistant.core.model.PinnedInsertionTarget
 import ch.monassistant.core.model.ScreenContextSnapshot
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicReference
 
 object LaunchIntents {
     const val EXTRA_LAUNCH_MODE = "extra_launch_mode"
     const val EXTRA_AUTO_START = "extra_auto_start"
+    const val EXTRA_INTERNAL_LAUNCH_TOKEN = "extra_internal_launch_token"
     const val MODE_LIVE_CONTEXT = "live_context"
     const val MODE_STANDALONE = "standalone"
 }
@@ -27,12 +31,23 @@ object LaunchIntents {
 /**
  * In-memory notification ring buffer shared across NotificationListenerService,
  * AccessibilityService, and UI without persisting sensitive messages on disk.
+ * Automatically excludes expired notifications older than [ttlMs] (default 5 min).
  */
-class InMemoryNotificationBuffer(private val maxItems: Int = 12) : NotificationBuffer {
+class InMemoryNotificationBuffer(
+    private val maxItems: Int = 12,
+    private val ttlMs: Long = 5 * 60_000L,
+    private val clockMs: () -> Long = { System.currentTimeMillis() }
+) : NotificationBuffer {
     private val items = CopyOnWriteArrayList<NotificationSnippet>()
 
     override fun recentNotifications(limit: Int): List<NotificationSnippet> {
-        return items.takeLast(limit).reversed()
+        val now = clockMs()
+        val fresh = items.filter { now - it.timestampMs in 0..ttlMs }
+        if (fresh.size != items.size) {
+            items.clear()
+            items.addAll(fresh)
+        }
+        return fresh.takeLast(limit).reversed()
     }
 
     override fun record(snippet: NotificationSnippet) {
@@ -49,6 +64,7 @@ class InMemoryNotificationBuffer(private val maxItems: Int = 12) : NotificationB
 
 /**
  * Fallback ScreenContextProvider used when AccessibilityService is not yet enabled.
+ * Returns [InsertionResult.FAILED] rather than falsely claiming clipboard copy succeeded.
  */
 class DefaultScreenContextProvider : ScreenContextProvider {
     private val _snapshot = MutableStateFlow(ScreenContextSnapshot())
@@ -61,8 +77,13 @@ class DefaultScreenContextProvider : ScreenContextProvider {
 
     override fun currentSnapshot(): ScreenContextSnapshot = _snapshot.value
 
-    override suspend fun requestInsertText(subject: String?, body: String): InsertionResult {
-        return InsertionResult.COPIED_ONLY
+    override suspend fun requestInsertText(
+        subject: String?,
+        body: String,
+        pinnedTarget: PinnedInsertionTarget?,
+        preferFocusedFieldOnly: Boolean
+    ): InsertionResult {
+        return InsertionResult.FAILED
     }
 
     override suspend fun requestUndoLastInsert(): Boolean = false
@@ -101,8 +122,14 @@ object MonAssistantRuntime {
     @Volatile
     private var activeScreenProvider: ScreenContextProvider? = null
 
+    private val pendingInternalLaunchToken = AtomicReference<String?>(null)
+    private val pendingPinnedTarget = AtomicReference<PinnedInsertionTarget?>(null)
+
     private val _overlayKeyboardVisible = MutableStateFlow(false)
     val overlayKeyboardVisible: StateFlow<Boolean> = _overlayKeyboardVisible.asStateFlow()
+
+    private val _overlayImeTopPx = MutableStateFlow(0)
+    val overlayImeTopPx: StateFlow<Int> = _overlayImeTopPx.asStateFlow()
 
     private val _overlaySensitiveScreen = MutableStateFlow(false)
     val overlaySensitiveScreen: StateFlow<Boolean> = _overlaySensitiveScreen.asStateFlow()
@@ -113,14 +140,51 @@ object MonAssistantRuntime {
     private val _latestContextSnapshot = MutableStateFlow(ScreenContextSnapshot())
     val latestContextSnapshot: StateFlow<ScreenContextSnapshot> = _latestContextSnapshot.asStateFlow()
 
+    private val _lastInsertionResult = MutableStateFlow<Pair<Long, InsertionResult>?>(null)
+    val lastInsertionResult: StateFlow<Pair<Long, InsertionResult>?> = _lastInsertionResult.asStateFlow()
+
     fun registerScreenProvider(provider: ScreenContextProvider?) {
         activeScreenProvider = provider
     }
 
     fun screenProvider(): ScreenContextProvider = activeScreenProvider ?: fallbackScreenProvider
 
+    fun isAccessibilityConnected(): Boolean = activeScreenProvider != null
+
+    /**
+     * Issues a single-use in-process nonce authorizing auto-start voice capture from
+     * the internal overlay bubble. External apps cannot forge this token.
+     */
+    fun issueInternalLaunchToken(pinnedTarget: PinnedInsertionTarget? = null): String {
+        val token = UUID.randomUUID().toString()
+        pendingInternalLaunchToken.set(token)
+        pendingPinnedTarget.set(pinnedTarget)
+        return token
+    }
+
+    fun consumeInternalLaunchToken(token: String?): Boolean {
+        if (token.isNullOrBlank()) return false
+        val expected = pendingInternalLaunchToken.get() ?: return false
+        return if (expected == token && pendingInternalLaunchToken.compareAndSet(expected, null)) {
+            true
+        } else {
+            false
+        }
+    }
+
+    fun consumePendingPinnedTarget(): PinnedInsertionTarget? {
+        return pendingPinnedTarget.getAndSet(null)
+    }
+
     fun updateKeyboardVisibility(visible: Boolean) {
         _overlayKeyboardVisible.value = visible
+        if (!visible) {
+            _overlayImeTopPx.value = 0
+        }
+    }
+
+    fun updateImeTopPx(topPx: Int) {
+        _overlayImeTopPx.value = topPx.coerceAtLeast(0)
     }
 
     fun updateSensitiveScreen(sensitive: Boolean) {
@@ -133,5 +197,9 @@ object MonAssistantRuntime {
 
     fun publishContextSnapshot(snapshot: ScreenContextSnapshot) {
         _latestContextSnapshot.value = snapshot
+    }
+
+    fun publishInsertionResult(result: InsertionResult) {
+        _lastInsertionResult.value = System.currentTimeMillis() to result
     }
 }

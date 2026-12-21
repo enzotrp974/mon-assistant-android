@@ -9,6 +9,7 @@ import ch.monassistant.core.model.InsertionResult
 import ch.monassistant.core.model.KaraokeState
 import ch.monassistant.core.model.MemoryEntry
 import ch.monassistant.core.model.NotificationSnippet
+import ch.monassistant.core.model.PinnedInsertionTarget
 import ch.monassistant.core.model.ScreenContextSnapshot
 import ch.monassistant.core.model.UserProfile
 import ch.monassistant.core.model.VoiceSessionState
@@ -57,7 +58,24 @@ interface ScreenContextProvider {
     val sensitiveScreenFlow: StateFlow<Boolean>
 
     fun currentSnapshot(): ScreenContextSnapshot
-    suspend fun requestInsertText(subject: String?, body: String): InsertionResult
+    fun refreshCurrentSnapshot(): ScreenContextSnapshot = currentSnapshot()
+    fun pinCurrentTarget(): PinnedInsertionTarget? = null
+    suspend fun requestInsertText(
+        subject: String?,
+        body: String,
+        pinnedTarget: PinnedInsertionTarget? = null,
+        preferFocusedFieldOnly: Boolean = false
+    ): InsertionResult
+
+    fun scheduleInsertAfterBackground(
+        subject: String?,
+        body: String,
+        pinnedTarget: PinnedInsertionTarget? = null,
+        onResult: (InsertionResult) -> Unit = {}
+    ) {
+        onResult(InsertionResult.FAILED)
+    }
+
     suspend fun requestUndoLastInsert(): Boolean
 }
 

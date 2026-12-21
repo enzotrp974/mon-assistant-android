@@ -114,6 +114,7 @@ class GeminiLiveSession(
     private val pendingTextTurns = ConcurrentLinkedQueue<String>()
     private val userTranscriptBuffer = StringBuilder()
     private val assistantTranscriptBuffer = StringBuilder()
+    private val liveTranscriptTurns = mutableListOf<Pair<String, String>>()
 
     // Fallback REST conversation state
     private val fallbackLock = Any()
@@ -165,7 +166,8 @@ class GeminiLiveSession(
         sessionScope = scope
 
         val wsRequest = Request.Builder()
-            .url("$LIVE_WS_ENDPOINT?key=$apiKey")
+            .url(LIVE_WS_ENDPOINT)
+            .header("x-goog-api-key", apiKey)
             .build()
 
         webSocket = httpClient.newWebSocket(wsRequest, createWebSocketListener(scope))
@@ -212,6 +214,7 @@ class GeminiLiveSession(
         this.paused.set(paused)
         audioEngine.setPaused(paused)
         if (paused) {
+            audioEngine.flushPlayback()
             synchronized(fallbackLock) {
                 fallbackVadBuffer.reset()
                 fallbackSpeechActive = false
@@ -315,7 +318,7 @@ class GeminiLiveSession(
             when (event) {
                 LiveServerEvent.SetupComplete -> onLiveSetupComplete(socket)
                 is LiveServerEvent.AudioChunk -> {
-                    if (!isMutedFlow.value) {
+                    if (!isMutedFlow.value && !paused.get()) {
                         _stateFlow.value = VoiceSessionState.SPEAKING
                         audioEngine.enqueueOutputAudio(event.pcmBytes)
                     }
@@ -352,6 +355,7 @@ class GeminiLiveSession(
                     _stateFlow.value = if (paused.get()) VoiceSessionState.PAUSED else VoiceSessionState.LISTENING
                 }
                 LiveServerEvent.TurnComplete -> {
+                    snapshotCompletedLiveTurn()
                     clearTranscriptBuffers()
                     _stateFlow.value = if (paused.get()) VoiceSessionState.PAUSED else VoiceSessionState.LISTENING
                 }
@@ -378,8 +382,10 @@ class GeminiLiveSession(
 
     private fun onLiveSetupComplete(socket: WebSocket) {
         if (!setupCompleted.compareAndSet(false, true)) return
-        ensureAudioCaptureStarted()
-        _stateFlow.value = if (paused.get()) VoiceSessionState.PAUSED else VoiceSessionState.LISTENING
+        val started = ensureAudioCaptureStarted()
+        if (started) {
+            _stateFlow.value = if (paused.get()) VoiceSessionState.PAUSED else VoiceSessionState.LISTENING
+        }
 
         while (true) {
             val queued = pendingTextTurns.poll() ?: break
@@ -387,8 +393,8 @@ class GeminiLiveSession(
         }
     }
 
-    private fun ensureAudioCaptureStarted() {
-        audioEngine.start(
+    private fun ensureAudioCaptureStarted(): Boolean {
+        return audioEngine.start(
             onAudioCaptured = { pcm16k ->
                 if (!active.get() || paused.get()) return@start
                 if (fallbackMode.get()) {
@@ -528,9 +534,15 @@ class GeminiLiveSession(
         runCatching { oldSocket?.close(1000, "Bascule mode secours") }
         audioEngine.flushPlayback()
 
+        // Transfer all Live transcript turns into REST fallback history so context is never lost.
+        snapshotCompletedLiveTurn()
+        seedFallbackHistoryFromLiveTranscripts()
+
         emitEvent(VoiceUiEvent.ConnectionFallback(reason))
-        ensureAudioCaptureStarted()
-        _stateFlow.value = if (paused.get()) VoiceSessionState.PAUSED else VoiceSessionState.LISTENING
+        val started = ensureAudioCaptureStarted()
+        if (started) {
+            _stateFlow.value = if (paused.get()) VoiceSessionState.PAUSED else VoiceSessionState.LISTENING
+        }
 
         while (true) {
             val queued = pendingTextTurns.poll() ?: break
@@ -558,9 +570,18 @@ class GeminiLiveSession(
                 fallbackVadBuffer.write(pcm16k)
             } else if (fallbackSpeechActive) {
                 fallbackVadBuffer.write(pcm16k)
+            }
+
+            if (fallbackSpeechActive) {
                 val silentFor = now - fallbackLastSpeechMs
                 val totalDuration = now - fallbackSpeechStartMs
-                if (silentFor >= FALLBACK_SILENCE_STOP_MS || totalDuration >= FALLBACK_MAX_UTTERANCE_MS) {
+                if (shouldFlushFallbackUtterance(
+                        isAboveSpeechThreshold = level >= FALLBACK_SPEECH_THRESHOLD,
+                        silentDurationMs = silentFor,
+                        totalDurationMs = totalDuration,
+                        bufferedBytes = fallbackVadBuffer.size()
+                    )
+                ) {
                     completedUtterance = fallbackVadBuffer.toByteArray()
                     fallbackVadBuffer.reset()
                     fallbackSpeechActive = false
@@ -638,49 +659,38 @@ class GeminiLiveSession(
 
         synchronized(fallbackLock) {
             fallbackHistory.add(userContent)
-            if (fallbackHistory.size > 16) {
-                fallbackHistory.removeAt(0)
-            }
+            trimFallbackHistorySafely(fallbackHistory, maxEntries = 16)
         }
 
+        var includeGoogleSearch = true
         repeat(3) {
             if (!active.get()) return
             val contentsSnapshot = synchronized(fallbackLock) {
                 buildJsonArray { fallbackHistory.forEach { add(it) } }
             }
 
-            val requestBody = buildJsonObject {
-                put("systemInstruction", buildJsonObject {
-                    put("parts", buildJsonArray {
-                        add(buildJsonObject {
-                            put("text", systemPrompt)
-                        })
-                    })
-                })
-                put("contents", contentsSnapshot)
-                put("tools", LiveProtocolParser.buildLiveToolsJsonArray())
+            val responseJson = executeFallbackRestCall(
+                url = url,
+                systemPrompt = systemPrompt,
+                contentsSnapshot = contentsSnapshot,
+                includeGoogleSearch = includeGoogleSearch
+            ).let { result ->
+                if (result.httpCode == 400 && includeGoogleSearch) {
+                    // Some Gemini Flash endpoints reject combining googleSearch + functionDeclarations;
+                    // retry seamlessly with functionDeclarations alone.
+                    includeGoogleSearch = false
+                    executeFallbackRestCall(
+                        url = url,
+                        systemPrompt = systemPrompt,
+                        contentsSnapshot = contentsSnapshot,
+                        includeGoogleSearch = false
+                    )
+                } else {
+                    result
+                }
             }
 
-            val request = Request.Builder()
-                .url(url)
-                .post(requestBody.toString().toRequestBody(JSON_MEDIA_TYPE))
-                .header("x-goog-api-key", currentApiKey)
-                .build()
-
-            val responseJson = try {
-                restClient.newCall(request).execute().use { resp ->
-                    val raw = resp.body?.string().orEmpty()
-                    if (!resp.isSuccessful) {
-                        emitEvent(
-                            VoiceUiEvent.SessionError(
-                                "Le serveur Gemini est temporairement indisponible (${resp.code})."
-                            )
-                        )
-                        return
-                    }
-                    raw
-                }
-            } catch (_: IOException) {
+            if (responseJson.networkError) {
                 emitEvent(
                     VoiceUiEvent.SessionError(
                         "Pas de connexion internet pour le moment. Réessaie dès que le réseau revient."
@@ -688,8 +698,16 @@ class GeminiLiveSession(
                 )
                 return
             }
+            if (!responseJson.isSuccess) {
+                emitEvent(
+                    VoiceUiEvent.SessionError(
+                        "Le serveur Gemini est temporairement indisponible (${responseJson.httpCode})."
+                    )
+                )
+                return
+            }
 
-            val parsed = parseFallbackRestCandidate(responseJson) ?: return
+            val parsed = parseFallbackRestCandidate(responseJson.body) ?: return
             synchronized(fallbackLock) {
                 fallbackHistory.add(parsed.modelContent)
             }
@@ -710,6 +728,9 @@ class GeminiLiveSession(
                     toolResults.forEach { res ->
                         add(buildJsonObject {
                             put("functionResponse", buildJsonObject {
+                                if (res.id.isNotBlank()) {
+                                    put("id", res.id)
+                                }
                                 put("name", res.name)
                                 put("response", res.response)
                             })
@@ -720,6 +741,54 @@ class GeminiLiveSession(
             synchronized(fallbackLock) {
                 fallbackHistory.add(functionResponseContent)
             }
+        }
+    }
+
+    private data class RestCallResult(
+        val isSuccess: Boolean,
+        val httpCode: Int = 0,
+        val body: String = "",
+        val networkError: Boolean = false
+    )
+
+    private fun executeFallbackRestCall(
+        url: String,
+        systemPrompt: String,
+        contentsSnapshot: JsonArray,
+        includeGoogleSearch: Boolean
+    ): RestCallResult {
+        val requestBody = buildJsonObject {
+            put("systemInstruction", buildJsonObject {
+                put("parts", buildJsonArray {
+                    add(buildJsonObject {
+                        put("text", systemPrompt)
+                    })
+                })
+            })
+            put("contents", contentsSnapshot)
+            if (includeGoogleSearch) {
+                put("tools", LiveProtocolParser.buildLiveToolsJsonArray())
+                put("toolConfig", buildJsonObject {
+                    put("includeServerSideToolInvocations", true)
+                })
+            } else {
+                put("tools", LiveProtocolParser.buildFunctionDeclarationsOnlyToolsJsonArray())
+            }
+        }
+
+        val request = Request.Builder()
+            .url(url)
+            .post(requestBody.toString().toRequestBody(JSON_MEDIA_TYPE))
+            .header("x-goog-api-key", currentApiKey)
+            .build()
+
+        return try {
+            restClient.newCall(request).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                RestCallResult(isSuccess = resp.isSuccessful, httpCode = resp.code, body = raw)
+            }
+        } catch (_: IOException) {
+            RestCallResult(isSuccess = false, networkError = true)
         }
     }
 
@@ -752,10 +821,11 @@ class GeminiLiveSession(
             }
             val fc = part["functionCall"] as? JsonObject
             if (fc != null) {
+                val id = (fc["id"] as? JsonPrimitive)?.takeIf { it.isString }?.content.orEmpty()
                 val name = (fc["name"] as? JsonPrimitive)?.takeIf { it.isString }?.content
                 if (!name.isNullOrBlank()) {
                     val args = (fc["args"] as? JsonObject) ?: buildJsonObject {}
-                    calls += LiveFunctionCall(id = "", name = name, args = args)
+                    calls += LiveFunctionCall(id = id, name = name, args = args)
                 }
             }
         }
@@ -782,6 +852,41 @@ class GeminiLiveSession(
         }
     }
 
+    private fun snapshotCompletedLiveTurn() {
+        val userText = synchronized(userTranscriptBuffer) { userTranscriptBuffer.toString().trim() }
+        val assistantText = synchronized(assistantTranscriptBuffer) { assistantTranscriptBuffer.toString().trim() }
+        synchronized(fallbackLock) {
+            if (userText.isNotBlank()) {
+                liveTranscriptTurns.add("user" to userText)
+            }
+            if (assistantText.isNotBlank()) {
+                liveTranscriptTurns.add("model" to assistantText)
+            }
+            while (liveTranscriptTurns.size > 12) {
+                liveTranscriptTurns.removeAt(0)
+            }
+        }
+    }
+
+    private fun seedFallbackHistoryFromLiveTranscripts() {
+        synchronized(fallbackLock) {
+            if (fallbackHistory.isNotEmpty() || liveTranscriptTurns.isEmpty()) return
+            for ((role, text) in liveTranscriptTurns) {
+                fallbackHistory.add(
+                    buildJsonObject {
+                        put("role", role)
+                        put("parts", buildJsonArray {
+                            add(buildJsonObject {
+                                put("text", text)
+                            })
+                        })
+                    }
+                )
+            }
+            trimFallbackHistorySafely(fallbackHistory, maxEntries = 14)
+        }
+    }
+
     private fun clearTranscriptBuffers() {
         synchronized(userTranscriptBuffer) { userTranscriptBuffer.clear() }
         synchronized(assistantTranscriptBuffer) { assistantTranscriptBuffer.clear() }
@@ -790,6 +895,7 @@ class GeminiLiveSession(
     private fun resetFallbackState() {
         synchronized(fallbackLock) {
             fallbackHistory.clear()
+            liveTranscriptTurns.clear()
             fallbackVadBuffer.reset()
             fallbackSpeechActive = false
             fallbackLastSpeechMs = 0L
@@ -812,10 +918,38 @@ class GeminiLiveSession(
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private val json = Json { ignoreUnknownKeys = true }
 
-        private const val FALLBACK_SPEECH_THRESHOLD = 0.18f
-        private const val FALLBACK_SILENCE_STOP_MS = 1_400L
-        private const val FALLBACK_MAX_UTTERANCE_MS = 15_000L
+        internal const val FALLBACK_SPEECH_THRESHOLD = 0.18f
+        internal const val FALLBACK_SILENCE_STOP_MS = 1_400L
+        internal const val FALLBACK_MAX_UTTERANCE_MS = 15_000L
+        internal const val FALLBACK_MAX_AUDIO_BYTES = 16_000 * 2 * 16 // ~16s @ 16kHz 16-bit mono
         private const val MIN_FALLBACK_AUDIO_BYTES = 16_000 // ~0.5s @ 16kHz 16-bit mono
+
+        internal fun shouldFlushFallbackUtterance(
+            isAboveSpeechThreshold: Boolean,
+            silentDurationMs: Long,
+            totalDurationMs: Long,
+            bufferedBytes: Int
+        ): Boolean {
+            if (totalDurationMs >= FALLBACK_MAX_UTTERANCE_MS) return true
+            if (bufferedBytes >= FALLBACK_MAX_AUDIO_BYTES) return true
+            return !isAboveSpeechThreshold && silentDurationMs >= FALLBACK_SILENCE_STOP_MS
+        }
+
+        internal fun trimFallbackHistorySafely(history: MutableList<JsonObject>, maxEntries: Int) {
+            while (history.size > maxEntries) {
+                history.removeAt(0)
+            }
+            while (history.isNotEmpty() && !isPlainUserTurn(history.first())) {
+                history.removeAt(0)
+            }
+        }
+
+        private fun isPlainUserTurn(content: JsonObject): Boolean {
+            val role = (content["role"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+            if (role != "user") return false
+            val parts = content["parts"] as? JsonArray ?: return false
+            return parts.none { part -> (part as? JsonObject)?.containsKey("functionResponse") == true }
+        }
 
         private fun defaultOkHttpClient(): OkHttpClient {
             return OkHttpClient.Builder()

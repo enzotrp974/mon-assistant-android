@@ -17,6 +17,7 @@ import ch.monassistant.core.model.InsertionResult
 import ch.monassistant.core.model.KaraokeState
 import ch.monassistant.core.model.MemoryEntry
 import ch.monassistant.core.model.PermissionSnapshot
+import ch.monassistant.core.model.PinnedInsertionTarget
 import ch.monassistant.core.model.ScreenContextSnapshot
 import ch.monassistant.core.model.UserProfile
 import ch.monassistant.core.model.VoiceSessionState
@@ -62,7 +63,9 @@ data class MainUiState(
     val webVerificationQuery: String? = null,
     val sessionErrorMessage: String? = null,
     val fallbackNotice: String? = null,
+    val isFallbackActive: Boolean = false,
     val activeContext: ScreenContextSnapshot = ScreenContextSnapshot(),
+    val pinnedTarget: PinnedInsertionTarget? = null,
     val isContextDismissed: Boolean = false,
     val currentDraft: DraftMessage? = null,
     val karaokeState: KaraokeState = KaraokeState(),
@@ -70,7 +73,8 @@ data class MainUiState(
     val isFeedbackWarning: Boolean = false,
     val showHiddenSettings: Boolean = false,
     val showRecentDrafts: Boolean = false,
-    val shouldFinishToTargetApp: Boolean = false
+    val shouldFinishToTargetApp: Boolean = false,
+    val isDemoPreviewMode: Boolean = false
 )
 
 class MainViewModel(
@@ -97,6 +101,8 @@ class MainViewModel(
     private var activeLiveSession: LiveAssistantSession? = null
     private var sessionCollectionJob: Job? = null
     private var pendingAutoStart: Boolean = false
+    private var resumeMicAfterFallbackTts: Boolean = false
+    private var wasKaraokeSpeaking: Boolean = false
 
     init {
         val savedKey = keyStore?.getApiKey().orEmpty()
@@ -147,13 +153,19 @@ class MainViewModel(
         val reader = karaokeReader ?: return
         viewModelScope.launch {
             reader.stateFlow.collect { karaoke ->
+                val justFinished = wasKaraokeSpeaking && !karaoke.isSpeaking
+                wasKaraokeSpeaking = karaoke.isSpeaking
                 _uiState.update { it.copy(karaokeState = karaoke) }
+                if (justFinished && resumeMicAfterFallbackTts) {
+                    resumeMicAfterFallbackTts = false
+                    activeLiveSession?.setPaused(false)
+                }
             }
         }
     }
 
     private fun applyProfile(profile: UserProfile) {
-        val newRoute = resolveRoute(profile)
+        val newRoute = resolveRoute(profile, _uiState.value.isDemoPreviewMode)
         _uiState.update { current ->
             current.copy(
                 profile = profile,
@@ -166,9 +178,9 @@ class MainViewModel(
         }
     }
 
-    private fun resolveRoute(profile: UserProfile): AppRoute {
+    private fun resolveRoute(profile: UserProfile, demoPreviewMode: Boolean = false): AppRoute {
         return when {
-            !profile.enzoSetupCompleted -> AppRoute.ENZO_SETUP
+            !profile.enzoSetupCompleted && !demoPreviewMode -> AppRoute.ENZO_SETUP
             !profile.dadOnboardingCompleted -> AppRoute.DAD_ONBOARDING
             else -> AppRoute.ASSISTANT_MAIN
         }
@@ -177,7 +189,8 @@ class MainViewModel(
     fun onLaunchIntent(
         mode: String?,
         autoStart: Boolean,
-        explicitSnapshot: ScreenContextSnapshot? = null
+        explicitSnapshot: ScreenContextSnapshot? = null,
+        pinnedTarget: PinnedInsertionTarget? = null
     ) {
         val snapshot = when (mode) {
             LaunchIntents.MODE_LIVE_CONTEXT -> {
@@ -194,6 +207,7 @@ class MainViewModel(
         _uiState.update {
             it.copy(
                 activeContext = snapshot,
+                pinnedTarget = if (mode == LaunchIntents.MODE_LIVE_CONTEXT) pinnedTarget else null,
                 isContextDismissed = false,
                 insertionFeedback = null,
                 shouldFinishToTargetApp = false
@@ -304,7 +318,18 @@ class MainViewModel(
 
     fun completeEnzoSetup() {
         val updated = _uiState.value.profile.copy(enzoSetupCompleted = true)
+        _uiState.update { it.copy(isDemoPreviewMode = false) }
         saveProfileInternal(updated)
+    }
+
+    /** Permet à Enzo de prévisualiser les écrans sans marquer l'installation comme terminée. */
+    fun enterDemoPreviewMode() {
+        _uiState.update { current ->
+            current.copy(
+                isDemoPreviewMode = true,
+                route = resolveRoute(current.profile, demoPreviewMode = true)
+            )
+        }
     }
 
     // --- Dad Onboarding ---
@@ -354,8 +379,8 @@ class MainViewModel(
         karaokeReader?.stop()
         stopVoiceSession()
         val updated = _uiState.value.profile.copy(enzoSetupCompleted = false)
+        _uiState.update { it.copy(showHiddenSettings = false, isDemoPreviewMode = false) }
         saveProfileInternal(updated)
-        _uiState.update { it.copy(showHiddenSettings = false) }
     }
 
     // --- Sound & Live Voice Conversation ---
@@ -476,6 +501,16 @@ class MainViewModel(
                         webVerificationQuery = null
                     )
                 }
+                val stateNow = _uiState.value
+                if (stateNow.isFallbackActive && stateNow.isSoundEnabled && event.text.isNotBlank()) {
+                    resumeMicAfterFallbackTts = true
+                    activeLiveSession?.setPaused(true)
+                    karaokeReader?.speak(
+                        text = event.text,
+                        language = guessLanguage(event.text),
+                        rate = stateNow.profile.preferredSpeechRate
+                    )
+                }
             }
 
             is VoiceUiEvent.WebVerificationStarted -> {
@@ -486,7 +521,10 @@ class MainViewModel(
 
             is VoiceUiEvent.ConnectionFallback -> {
                 _uiState.update {
-                    it.copy(fallbackNotice = event.reason)
+                    it.copy(
+                        fallbackNotice = event.reason,
+                        isFallbackActive = true
+                    )
                 }
             }
 
@@ -528,7 +566,7 @@ class MainViewModel(
 
         if (_uiState.value.isSoundEnabled) {
             karaokeReader?.speak(
-                text = draft.body,
+                text = buildDraftSpokenText(draft),
                 language = draft.language,
                 rate = _uiState.value.profile.preferredSpeechRate
             )
@@ -542,12 +580,38 @@ class MainViewModel(
     }
 
     fun stopVoiceSession() {
+        resumeMicAfterFallbackTts = false
         stopActiveSessionOnly()
         _uiState.update {
             it.copy(
                 sessionState = VoiceSessionState.IDLE,
                 audioLevel = 0f,
-                webVerificationQuery = null
+                webVerificationQuery = null,
+                isFallbackActive = false
+            )
+        }
+    }
+
+    fun onAppBackgrounded() {
+        karaokeReader?.stop()
+        stopVoiceSession()
+    }
+
+    fun startNewMessage() {
+        karaokeReader?.stop()
+        stopVoiceSession()
+        _uiState.update {
+            it.copy(
+                currentDraft = null,
+                assistantMode = AssistantScreenMode.CONVERSATION,
+                sessionState = VoiceSessionState.IDLE,
+                lastUserTranscript = "",
+                lastAssistantMessage = "",
+                insertionFeedback = null,
+                isFeedbackWarning = false,
+                sessionErrorMessage = null,
+                fallbackNotice = null,
+                isFallbackActive = false
             )
         }
     }
@@ -563,6 +627,7 @@ class MainViewModel(
         _uiState.update {
             it.copy(
                 isContextDismissed = true,
+                pinnedTarget = null,
                 activeContext = ScreenContextSnapshot(kind = AppContextKind.STANDALONE)
             )
         }
@@ -576,7 +641,7 @@ class MainViewModel(
             karaokeReader?.stop()
         } else {
             karaokeReader?.speak(
-                text = draft.body,
+                text = buildDraftSpokenText(draft),
                 language = draft.language,
                 rate = _uiState.value.profile.preferredSpeechRate
             )
@@ -594,12 +659,52 @@ class MainViewModel(
         startVoiceSession(initialDraftContext = draft)
     }
 
+    fun scheduleBackgroundInsert() {
+        val draft = _uiState.value.currentDraft ?: return
+        val pinned = _uiState.value.pinnedTarget
+        karaokeReader?.stop()
+        screenProviderResolver().scheduleInsertAfterBackground(
+            subject = draft.subject,
+            body = draft.body,
+            pinnedTarget = pinned
+        ) { result ->
+            when (result) {
+                InsertionResult.INSERTED_DIRECTLY,
+                InsertionResult.INSERTED_VIA_PASTE -> {
+                    _uiState.update {
+                        it.copy(
+                            insertionFeedback = "Texte collé !",
+                            isFeedbackWarning = false
+                        )
+                    }
+                }
+                InsertionResult.COPIED_ONLY -> {
+                    _uiState.update {
+                        it.copy(
+                            insertionFeedback = "Copié dans le presse-papiers.",
+                            isFeedbackWarning = false
+                        )
+                    }
+                }
+                InsertionResult.FAILED -> {
+                    _uiState.update {
+                        it.copy(
+                            insertionFeedback = "Collage impossible ici, utilise Copier.",
+                            isFeedbackWarning = true
+                        )
+                    }
+                }
+            }
+        }
+    }
+
     fun insertCurrentDraft() {
         val draft = _uiState.value.currentDraft ?: return
+        val pinned = _uiState.value.pinnedTarget
         karaokeReader?.stop()
         viewModelScope.launch {
             val result = runCatching {
-                screenProviderResolver().requestInsertText(draft.subject, draft.body)
+                screenProviderResolver().requestInsertText(draft.subject, draft.body, pinnedTarget = pinned)
             }.getOrDefault(InsertionResult.FAILED)
 
             when (result) {
@@ -670,11 +775,17 @@ class MainViewModel(
         }
         if (_uiState.value.isSoundEnabled) {
             karaokeReader?.speak(
-                text = draft.body,
+                text = buildDraftSpokenText(draft),
                 language = draft.language,
                 rate = _uiState.value.profile.preferredSpeechRate
             )
         }
+    }
+
+    private fun guessLanguage(text: String): DraftLanguage {
+        val lower = text.lowercase()
+        val ptSignals = listOf("obrigado", "olá", "não", "você", "mensagem", "escrever", "posso", "queres")
+        return if (ptSignals.any { lower.contains(it) }) DraftLanguage.PORTUGUESE else DraftLanguage.FRENCH
     }
 
     fun clearRecentDrafts() {
@@ -725,7 +836,7 @@ class MainViewModel(
         _uiState.update {
             it.copy(
                 profile = updated,
-                route = resolveRoute(updated)
+                route = resolveRoute(updated, it.isDemoPreviewMode)
             )
         }
         viewModelScope.launch {
@@ -736,5 +847,19 @@ class MainViewModel(
     override fun onCleared() {
         super.onCleared()
         stopActiveSessionOnly()
+    }
+
+    companion object {
+        const val SUBJECT_PREFIX = "Objet : "
+        const val SUBJECT_BODY_SEPARATOR = ".\n\n"
+
+        fun buildDraftSpokenText(draft: DraftMessage): String {
+            val cleanSubject = draft.subject?.trim().orEmpty()
+            return if (cleanSubject.isNotBlank()) {
+                "$SUBJECT_PREFIX$cleanSubject$SUBJECT_BODY_SEPARATOR${draft.body}"
+            } else {
+                draft.body
+            }
+        }
     }
 }

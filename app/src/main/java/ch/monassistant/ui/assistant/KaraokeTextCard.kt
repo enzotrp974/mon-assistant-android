@@ -12,6 +12,7 @@ import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -39,6 +40,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import ch.monassistant.core.model.DraftLanguage
 import ch.monassistant.core.model.KaraokeState
+import ch.monassistant.ui.MainViewModel
 import ch.monassistant.ui.theme.MonAssistantColors
 import ch.monassistant.ui.theme.MonAssistantTextStyles
 
@@ -53,9 +55,52 @@ fun KaraokeTextCard(
     modifier: Modifier = Modifier,
     language: DraftLanguage? = null,
     subject: String? = null,
-    onCopySubject: ((String) -> Unit)? = null
+    onCopySubject: ((String) -> Unit)? = null,
+    onNewMessage: (() -> Unit)? = null
 ) {
-    val isReading = karaokeState.isSpeaking && karaokeState.text == text
+    val cleanSubject = subject?.trim().orEmpty()
+    val fullSpokenText = if (cleanSubject.isNotBlank()) {
+        "${MainViewModel.SUBJECT_PREFIX}$cleanSubject${MainViewModel.SUBJECT_BODY_SEPARATOR}$text"
+    } else {
+        text
+    }
+    val isReading = karaokeState.isSpeaking &&
+        (karaokeState.text == fullSpokenText || karaokeState.text == text)
+
+    val subjectKaraokeState = remember(karaokeState, cleanSubject, fullSpokenText) {
+        if (cleanSubject.isBlank() || karaokeState.text != fullSpokenText) {
+            KaraokeState()
+        } else {
+            val subjectOffset = MainViewModel.SUBJECT_PREFIX.length
+            val start = karaokeState.highlightStart - subjectOffset
+            val end = karaokeState.highlightEnd - subjectOffset
+            if (karaokeState.isSpeaking && start >= 0 && end <= cleanSubject.length && start < end) {
+                karaokeState.copy(text = cleanSubject, highlightStart = start, highlightEnd = end)
+            } else {
+                KaraokeState()
+            }
+        }
+    }
+
+    val bodyKaraokeState = remember(karaokeState, text, cleanSubject, fullSpokenText) {
+        if (karaokeState.text == text) {
+            karaokeState
+        } else if (cleanSubject.isNotBlank() && karaokeState.text == fullSpokenText) {
+            val bodyOffset = MainViewModel.SUBJECT_PREFIX.length +
+                cleanSubject.length +
+                MainViewModel.SUBJECT_BODY_SEPARATOR.length
+            val start = karaokeState.highlightStart - bodyOffset
+            val end = karaokeState.highlightEnd - bodyOffset
+            if (karaokeState.isSpeaking && start >= 0 && end <= text.length && start < end) {
+                karaokeState.copy(text = text, highlightStart = start, highlightEnd = end)
+            } else {
+                KaraokeState()
+            }
+        } else {
+            KaraokeState()
+        }
+    }
+
     Surface(
         color = MonAssistantColors.CrispWhite,
         shape = RoundedCornerShape(24.dp),
@@ -70,17 +115,52 @@ fun KaraokeTextCard(
             modifier = Modifier.padding(horizontal = 20.dp, vertical = 20.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            if (language != null) {
-                Text(
-                    text = if (isReading) "Je lis · ${language.displayName}" else language.displayName,
-                    fontSize = 16.sp,
-                    lineHeight = 22.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = if (isReading) MonAssistantColors.EmeraldInk else MonAssistantColors.InkMuted
-                )
+            if (language != null || onNewMessage != null) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    if (language != null) {
+                        Text(
+                            text = if (isReading) "Je lis · ${language.displayName}" else language.displayName,
+                            fontSize = 16.sp,
+                            lineHeight = 22.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = if (isReading) MonAssistantColors.EmeraldInk else MonAssistantColors.InkMuted
+                        )
+                    }
+                    if (onNewMessage != null) {
+                        Surface(
+                            onClick = onNewMessage,
+                            color = MonAssistantColors.WarmPaper,
+                            contentColor = MonAssistantColors.EmeraldInk,
+                            shape = RoundedCornerShape(999.dp),
+                            border = BorderStroke(1.dp, MonAssistantColors.WarmBorder)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Add,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = "Nouveau",
+                                    fontSize = 15.sp,
+                                    lineHeight = 20.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                    }
+                }
             }
 
-            if (!subject.isNullOrBlank()) {
+            if (cleanSubject.isNotBlank()) {
                 // L'icône est sur la ligne du libellé : l'objet garde toute la largeur de la feuille.
                 Column(modifier = Modifier.fillMaxWidth()) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -94,7 +174,7 @@ fun KaraokeTextCard(
                         )
                         if (onCopySubject != null) {
                             IconButton(
-                                onClick = { onCopySubject(subject) },
+                                onClick = { onCopySubject(cleanSubject) },
                                 modifier = Modifier.size(52.dp)
                             ) {
                                 Icon(
@@ -106,16 +186,16 @@ fun KaraokeTextCard(
                             }
                         }
                     }
-                    Text(
-                        text = subject,
-                        style = MonAssistantTextStyles.DraftSubject,
-                        color = MonAssistantColors.InkDark
+                    KaraokeText(
+                        text = cleanSubject,
+                        karaokeState = subjectKaraokeState,
+                        style = MonAssistantTextStyles.DraftSubject
                     )
                 }
                 HorizontalDivider(color = MonAssistantColors.WarmBorder)
             }
 
-            KaraokeText(text = text, karaokeState = karaokeState)
+            KaraokeText(text = text, karaokeState = bodyKaraokeState)
         }
     }
 }

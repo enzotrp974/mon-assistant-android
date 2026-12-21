@@ -148,7 +148,7 @@ object PromptBuilder {
         }
         if (context.existingDraft.isNotBlank()) {
             appendLine("- Brouillon déjà saisi dans le champ (à fusionner proprement) :")
-            appendLine(context.existingDraft.trim().take(1500))
+            appendLine(context.existingDraft.trim().take(12_000))
         }
         if (context.preKeyboardText.isNotBlank()) {
             appendLine("- Texte visible juste avant l'ouverture du clavier :")

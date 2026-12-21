@@ -66,8 +66,8 @@ class MediaAudioEngine {
     fun start(
         onAudioCaptured: (ByteArray) -> Unit,
         onError: (String) -> Unit = {}
-    ) {
-        if (running.getAndSet(true)) return
+    ): Boolean {
+        if (running.getAndSet(true)) return true
 
         playbackQueue.clear()
         playbackGeneration.incrementAndGet()
@@ -90,18 +90,18 @@ class MediaAudioEngine {
         } catch (se: SecurityException) {
             running.set(false)
             onError("Permission microphone requise pour écouter.")
-            return
+            return false
         } catch (t: Throwable) {
             running.set(false)
             onError("Impossible d'ouvrir le microphone.")
-            return
+            return false
         }
 
         if (record.state != AudioRecord.STATE_INITIALIZED) {
             runCatching { record.release() }
             running.set(false)
             onError("Microphone indisponible sur cet appareil.")
-            return
+            return false
         }
 
         audioRecord = record
@@ -110,10 +110,12 @@ class MediaAudioEngine {
         val track = createMediaAudioTrack()
         if (track == null || track.state != AudioTrack.STATE_INITIALIZED) {
             runCatching { track?.release() }
-            releaseRecord()
+            stopRecordOnly()
+            runCatching { record.release() }
+            audioRecord = null
             running.set(false)
             onError("Sortie audio indisponible.")
-            return
+            return false
         }
         synchronized(playbackLock) {
             audioTrack = track
@@ -129,6 +131,7 @@ class MediaAudioEngine {
         playbackThread = thread(start = true, isDaemon = true, name = "MonAssistant-MediaPlay") {
             playbackLoop()
         }
+        return true
     }
 
     fun enqueueOutputAudio(pcm24kBytes: ByteArray) {
@@ -194,13 +197,16 @@ class MediaAudioEngine {
         playbackQueue.clear()
         _audioLevelFlow.value = 0f
 
-        releaseRecord()
-        releaseTrack()
-
+        // Stop AudioRecord cleanly; actual release happens in captureLoop's finally block
+        // so read() never races with native release().
+        stopRecordOnly()
         captureThread?.interrupt()
         playbackThread?.interrupt()
         captureThread = null
         playbackThread = null
+
+        // AudioTrack release runs after playbackLoop exits (or immediately if no loop).
+        releaseTrack()
     }
 
     private fun attachEchoCanceler(audioSessionId: Int) {
@@ -280,6 +286,15 @@ class MediaAudioEngine {
             }
         } finally {
             _audioLevelFlow.value = 0f
+            runCatching {
+                if (record.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                    record.stop()
+                }
+            }
+            runCatching { record.release() }
+            if (audioRecord === record) {
+                audioRecord = null
+            }
         }
     }
 
@@ -321,28 +336,35 @@ class MediaAudioEngine {
                     }
                 }
                 val written = runCatching {
-                    track.write(pcm, offset, chunkLen, AudioTrack.WRITE_BLOCKING)
+                    track.write(pcm, offset, chunkLen, AudioTrack.WRITE_NON_BLOCKING)
                 }.getOrDefault(-1)
-                if (written <= 0) {
+                if (written < 0) {
                     return
                 }
-                offset += written
+                if (written == 0) {
+                    // Track buffer full; release lock and yield briefly so flushPlayback()/stop() never block UI thread.
+                    try {
+                        Thread.sleep(10L)
+                    } catch (_: InterruptedException) {
+                        return
+                    }
+                } else {
+                    offset += written
+                }
             }
         }
     }
 
-    private fun releaseRecord() {
+    private fun stopRecordOnly() {
         runCatching { echoCanceler?.release() }
         echoCanceler = null
         val record = audioRecord
-        audioRecord = null
         if (record != null) {
             runCatching {
                 if (record.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
                     record.stop()
                 }
             }
-            runCatching { record.release() }
         }
     }
 

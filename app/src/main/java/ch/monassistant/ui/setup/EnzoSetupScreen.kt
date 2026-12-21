@@ -82,7 +82,8 @@ fun EnzoSetupScreen(
     onApiKeyChange: (String) -> Unit,
     onValidateKey: () -> Unit,
     onRefreshPermissions: (PermissionSnapshot) -> Unit,
-    onCompleteSetup: () -> Unit
+    onCompleteSetup: () -> Unit,
+    onPreviewInterface: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -454,7 +455,9 @@ fun EnzoSetupScreen(
                 }
             }
 
-            if (!hasSavedApiKey || !permissions.requiredReady) {
+            val canCompleteSetup = hasSavedApiKey && permissions.requiredReady
+
+            if (!canCompleteSetup) {
                 Surface(
                     color = MonAssistantColors.TerracottaSoft,
                     shape = RoundedCornerShape(16.dp),
@@ -471,7 +474,7 @@ fun EnzoSetupScreen(
                             tint = MonAssistantColors.TerracottaInk
                         )
                         Text(
-                            text = "Pour une expérience complète, teste la clé API et active au moins Micro, Bulle et Accessibilité.",
+                            text = "Avant de remettre le téléphone à ton père, valide la clé API et active Micro, Bulle et Accessibilité.",
                             color = MonAssistantColors.InkDark,
                             fontSize = 16.sp,
                             lineHeight = 23.sp
@@ -480,19 +483,29 @@ fun EnzoSetupScreen(
                 }
             }
 
-            // STEP 3: Ready for Dad
+            // STEP 3: Ready for Dad (gated until key + required permissions are granted)
             AssistantButton(
                 text = "Prêt pour mon père",
                 onClick = {
                     PermissionChecker.startOverlayServiceIfPermitted(context)
                     onCompleteSetup()
                 },
-                enabled = !isValidatingKey,
+                enabled = !isValidatingKey && canCompleteSetup,
                 trailingIcon = Icons.AutoMirrored.Rounded.ArrowForward,
                 minHeight = 68.dp,
                 textStyle = MonAssistantTextStyles.BigButtonLabel,
                 modifier = Modifier.fillMaxWidth()
             )
+
+            if (!canCompleteSetup) {
+                AssistantButton(
+                    text = "Aperçu de l'interface (démo)",
+                    onClick = onPreviewInterface,
+                    role = AssistantButtonRole.OUTLINE,
+                    minHeight = 52.dp,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
 
             Spacer(modifier = Modifier.height(12.dp))
         }

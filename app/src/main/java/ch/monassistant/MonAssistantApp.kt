@@ -14,10 +14,7 @@ class MonAssistantApp : Application() {
     override fun onCreate() {
         super.onCreate()
 
-        val keyStore = EncryptedApiKeyStore(
-            context = this,
-            fallbackDefaultKey = BuildConfig.LOCAL_DEFAULT_GEMINI_KEY
-        )
+        val keyStore = EncryptedApiKeyStore(context = this)
         val memoryRepository = DataStoreMemoryRepository(this)
         val contactsLookup = AndroidContactsLookup(this)
         val expressClient = GeminiRestExpressClient(keyStore)

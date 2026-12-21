@@ -1,5 +1,8 @@
 package ch.monassistant
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -39,8 +42,8 @@ class MainActivity : ComponentActivity() {
             MonAssistantTheme {
                 val uiState by viewModel.uiState.collectAsStateWithLifecycle()
 
-                LaunchedEffect(uiState.profile.enzoSetupCompleted) {
-                    if (uiState.profile.enzoSetupCompleted) {
+                LaunchedEffect(uiState.profile.enzoSetupCompleted, uiState.permissions.hasOverlay) {
+                    if (uiState.profile.enzoSetupCompleted && uiState.permissions.hasOverlay) {
                         PermissionChecker.startOverlayServiceIfPermitted(this@MainActivity)
                     }
                 }
@@ -48,7 +51,7 @@ class MainActivity : ComponentActivity() {
                 LaunchedEffect(uiState.shouldFinishToTargetApp) {
                     if (uiState.shouldFinishToTargetApp) {
                         viewModel.consumeFinishToTargetApp()
-                        finish()
+                        moveTaskToBack(true)
                     }
                 }
 
@@ -75,7 +78,8 @@ class MainActivity : ComponentActivity() {
                             onApiKeyChange = viewModel::updateApiKeyInput,
                             onValidateKey = viewModel::validateAndSaveApiKey,
                             onRefreshPermissions = viewModel::refreshPermissions,
-                            onCompleteSetup = viewModel::completeEnzoSetup
+                            onCompleteSetup = viewModel::completeEnzoSetup,
+                            onPreviewInterface = viewModel::enterDemoPreviewMode
                         )
                     }
 
@@ -101,8 +105,9 @@ class MainActivity : ComponentActivity() {
                             onStopVoiceSession = viewModel::stopVoiceSession,
                             onDismissContext = viewModel::dismissContext,
                             onToggleKaraokePlayback = viewModel::toggleKaraokePlayback,
-                            onInsertDraft = viewModel::insertCurrentDraft,
+                            onInsertDraft = { handleInsertCurrentDraft() },
                             onModifyDraftByVoice = viewModel::modifyDraftByVoice,
+                            onNewMessage = viewModel::startNewMessage,
                             onOpenDraftReview = viewModel::openDraftReviewIfAvailable,
                             onShowFeedback = viewModel::showInsertionFeedback,
                             onOpenRecentDrafts = { viewModel.setShowRecentDrafts(true) },
@@ -148,7 +153,11 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         MonAssistantRuntime.updateOwnAppForeground(true)
-        viewModel.refreshPermissions(PermissionChecker.checkAll(this))
+        val perms = PermissionChecker.checkAll(this)
+        viewModel.refreshPermissions(perms)
+        if (viewModel.uiState.value.profile.enzoSetupCompleted && perms.hasOverlay) {
+            PermissionChecker.startOverlayServiceIfPermitted(this)
+        }
     }
 
     override fun onPause() {
@@ -156,9 +165,47 @@ class MainActivity : ComponentActivity() {
         super.onPause()
     }
 
+    override fun onStop() {
+        if (!isChangingConfigurations) {
+            viewModel.onAppBackgrounded()
+        }
+        super.onStop()
+    }
+
+    private fun handleInsertCurrentDraft() {
+        val draft = viewModel.uiState.value.currentDraft ?: return
+        if (!MonAssistantRuntime.isAccessibilityConnected()) {
+            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            clipboard?.setPrimaryClip(ClipData.newPlainText("Mon Assistant", draft.body))
+            viewModel.showInsertionFeedback(
+                "Service d'accessibilité inactif — texte copié dans le presse-papiers.",
+                isWarning = true
+            )
+            return
+        }
+        viewModel.scheduleBackgroundInsert()
+        moveTaskToBack(true)
+    }
+
     private fun handleLaunchIntent(intent: Intent?) {
-        val mode = intent?.getStringExtra(LaunchIntents.EXTRA_LAUNCH_MODE)
-        val autoStart = intent?.getBooleanExtra(LaunchIntents.EXTRA_AUTO_START, false) ?: false
-        viewModel.onLaunchIntent(mode = mode, autoStart = autoStart)
+        val token = intent?.getStringExtra(LaunchIntents.EXTRA_INTERNAL_LAUNCH_TOKEN)
+        val isAuthorizedInternal = MonAssistantRuntime.consumeInternalLaunchToken(token)
+        if (isAuthorizedInternal) {
+            val mode = intent?.getStringExtra(LaunchIntents.EXTRA_LAUNCH_MODE)
+            val autoStart = intent?.getBooleanExtra(LaunchIntents.EXTRA_AUTO_START, false) ?: false
+            val pinnedTarget = MonAssistantRuntime.consumePendingPinnedTarget()
+            viewModel.onLaunchIntent(
+                mode = mode,
+                autoStart = autoStart,
+                pinnedTarget = pinnedTarget
+            )
+        } else {
+            // Exported launcher activity ignores untrusted auto-start / context extras from third-party apps.
+            viewModel.onLaunchIntent(
+                mode = LaunchIntents.MODE_STANDALONE,
+                autoStart = false,
+                pinnedTarget = null
+            )
+        }
     }
 }

@@ -5,6 +5,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.animateDpAsState
@@ -74,6 +75,7 @@ import ch.monassistant.core.model.ScreenContextSnapshot
 import ch.monassistant.core.model.VoiceSessionState
 import ch.monassistant.ui.AssistantScreenMode
 import ch.monassistant.ui.MainUiState
+import ch.monassistant.ui.MainViewModel
 import ch.monassistant.ui.PermissionChecker
 import ch.monassistant.ui.theme.AdaptiveButtonRow
 import ch.monassistant.ui.theme.AssistantButton
@@ -97,6 +99,7 @@ fun AssistantMainScreen(
     onToggleKaraokePlayback: () -> Unit,
     onInsertDraft: () -> Unit,
     onModifyDraftByVoice: () -> Unit,
+    onNewMessage: () -> Unit = {},
     onOpenDraftReview: () -> Unit,
     onShowFeedback: (message: String, isWarning: Boolean) -> Unit,
     onOpenRecentDrafts: () -> Unit,
@@ -124,6 +127,10 @@ fun AssistantMainScreen(
             micAskedForModify = forModify
             micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
         }
+    }
+
+    BackHandler(enabled = state.assistantMode == AssistantScreenMode.DRAFT_REVIEW && state.currentDraft != null) {
+        onNewMessage()
     }
 
     Scaffold(containerColor = MonAssistantColors.WarmPaper) { innerPadding ->
@@ -182,6 +189,7 @@ fun AssistantMainScreen(
                     onToggleKaraoke = onToggleKaraokePlayback,
                     onInsertDraft = onInsertDraft,
                     onModifyByVoice = { withMicPermission(true) },
+                    onNewMessage = onNewMessage,
                     modifier = Modifier.weight(1f)
                 )
             } else {
@@ -498,9 +506,12 @@ private fun DraftReviewContent(
     onToggleKaraoke: () -> Unit,
     onInsertDraft: () -> Unit,
     onModifyByVoice: () -> Unit,
+    onNewMessage: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val isReading = state.karaokeState.isSpeaking && state.karaokeState.text == draft.body
+    val spokenDraftText = MainViewModel.buildDraftSpokenText(draft)
+    val isReading = state.karaokeState.isSpeaking &&
+        (state.karaokeState.text == spokenDraftText || state.karaokeState.text == draft.body)
     val canInsert = !state.isContextDismissed && state.activeContext.hasTargetField
 
     val modifyButton: @Composable () -> Unit = {
@@ -558,6 +569,7 @@ private fun DraftReviewContent(
                         language = draft.language,
                         subject = draft.subject,
                         onCopySubject = onCopySubject,
+                        onNewMessage = onNewMessage,
                         // Laisse la place à l'ombre de la feuille.
                         modifier = Modifier.padding(horizontal = 2.dp, vertical = 2.dp)
                     )

@@ -1,8 +1,10 @@
 package ch.monassistant.ui.settings
 
+import android.Manifest
 import android.content.ClipboardManager
 import android.content.Context
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -123,6 +125,18 @@ fun HiddenSettingsSheet(
             onApiKeyChange(scanned)
             onValidateKey()
         }
+    }
+
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) {
+        onRefreshPermissions(PermissionChecker.checkAll(context))
+    }
+
+    val contactsPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) {
+        onRefreshPermissions(PermissionChecker.checkAll(context))
     }
 
     LaunchedEffect(Unit) {
@@ -447,8 +461,12 @@ fun HiddenSettingsSheet(
 
             // Section 5: Permissions diagnostic
             SettingsSectionCard(title = "Diagnostic permissions") {
-                PermissionRow("Microphone", state.permissions.hasMic)
-                PermissionRow("Contacts", state.permissions.hasContacts)
+                PermissionRow("Microphone", state.permissions.hasMic) {
+                    micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                }
+                PermissionRow("Contacts", state.permissions.hasContacts) {
+                    contactsPermissionLauncher.launch(Manifest.permission.READ_CONTACTS)
+                }
                 PermissionRow("Bulle au-dessus des applis", state.permissions.hasOverlay) {
                     runCatching { context.startActivity(PermissionChecker.overlaySettingsIntent(context)) }
                 }

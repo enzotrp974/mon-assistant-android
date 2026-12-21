@@ -14,6 +14,7 @@ import ch.monassistant.core.model.GeminiModelConfig
 import ch.monassistant.core.model.InsertionResult
 import ch.monassistant.core.model.KaraokeState
 import ch.monassistant.core.model.MemoryEntry
+import ch.monassistant.core.model.PinnedInsertionTarget
 import ch.monassistant.core.model.ScreenContextSnapshot
 import ch.monassistant.core.model.UserProfile
 import ch.monassistant.core.model.VoiceSessionState
@@ -135,7 +136,8 @@ class MainViewModelTest {
         assertEquals(AssistantScreenMode.DRAFT_REVIEW, vm.uiState.value.assistantMode)
         assertEquals(draft, vm.uiState.value.currentDraft)
         assertEquals(1, karaokeReader.speakCalls.size)
-        assertEquals(draft.body, karaokeReader.speakCalls.first().text)
+        assertEquals(MainViewModel.buildDraftSpokenText(draft), karaokeReader.speakCalls.first().text)
+        assertTrue(karaokeReader.speakCalls.first().text.contains("Objet : Devis Immeuble Henry-Moussard"))
         assertEquals(0.92f, karaokeReader.speakCalls.first().rate, 0.001f)
         assertEquals(1, vm.uiState.value.recentDrafts.size)
         assertTrue(liveSession.stoppedCount >= 1)
@@ -222,7 +224,10 @@ class MainViewModelTest {
         assertFalse(state.showHiddenSettings)
         assertEquals(AssistantScreenMode.DRAFT_REVIEW, state.assistantMode)
         assertTrue(state.currentDraft?.subject.orEmpty().contains("Henry-Moussard"))
-        assertEquals(state.currentDraft?.body, karaokeReader.speakCalls.single().text)
+        assertEquals(
+            MainViewModel.buildDraftSpokenText(state.currentDraft!!),
+            karaokeReader.speakCalls.single().text
+        )
         assertTrue(state.recentDrafts.isEmpty())
     }
 
@@ -325,6 +330,82 @@ class MainViewModelTest {
         assertEquals("AIzaValidKey999", keyStore.getApiKey())
         assertEquals("models/gemini-live-test", keyStore.getModelConfig().liveModel)
         assertEquals("gemini-fast-test", keyStore.getModelConfig().fastModel)
+    }
+
+    @Test
+    fun `fallback mode speaks assistant clarifying questions when sound is on and resumes mic after`() = runTest {
+        memoryRepo.seedProfile(
+            UserProfile(enzoSetupCompleted = true, dadOnboardingCompleted = true)
+        )
+        val vm = createViewModel()
+        advanceUntilIdle()
+
+        vm.startVoiceSession()
+        advanceUntilIdle()
+
+        liveSession.emitEvent(VoiceUiEvent.ConnectionFallback("Mode secours activé"))
+        liveSession.emitEvent(VoiceUiEvent.TranscriptAssistant("C'est pour quel immeuble ?"))
+        advanceUntilIdle()
+
+        assertTrue(vm.uiState.value.isFallbackActive)
+        assertEquals(1, karaokeReader.speakCalls.size)
+        assertEquals("C'est pour quel immeuble ?", karaokeReader.speakCalls.single().text)
+        assertEquals(VoiceSessionState.PAUSED, liveSession.stateFlow.value)
+
+        // When TTS finishes, mic automatically resumes
+        karaokeReader.stop()
+        advanceUntilIdle()
+        assertEquals(VoiceSessionState.LISTENING, liveSession.stateFlow.value)
+    }
+
+    @Test
+    fun `startNewMessage exits draft review cleanly and stops karaoke`() = runTest {
+        memoryRepo.seedProfile(
+            UserProfile(enzoSetupCompleted = true, dadOnboardingCompleted = true)
+        )
+        val vm = createViewModel()
+        advanceUntilIdle()
+
+        vm.loadDemoDraft()
+        advanceUntilIdle()
+        assertEquals(AssistantScreenMode.DRAFT_REVIEW, vm.uiState.value.assistantMode)
+        assertTrue(vm.uiState.value.karaokeState.isSpeaking)
+
+        vm.startNewMessage()
+        advanceUntilIdle()
+        assertEquals(AssistantScreenMode.CONVERSATION, vm.uiState.value.assistantMode)
+        assertEquals(null, vm.uiState.value.currentDraft)
+        assertFalse(vm.uiState.value.karaokeState.isSpeaking)
+    }
+
+    @Test
+    fun `enterDemoPreviewMode previews onboarding without persisting enzoSetupCompleted`() = runTest {
+        val vm = createViewModel()
+        advanceUntilIdle()
+        assertEquals(AppRoute.ENZO_SETUP, vm.uiState.value.route)
+
+        vm.enterDemoPreviewMode()
+        advanceUntilIdle()
+        assertEquals(AppRoute.DAD_ONBOARDING, vm.uiState.value.route)
+        assertFalse(vm.uiState.value.profile.enzoSetupCompleted)
+    }
+
+    @Test
+    fun `onAppBackgrounded stops active voice session and karaoke`() = runTest {
+        memoryRepo.seedProfile(
+            UserProfile(enzoSetupCompleted = true, dadOnboardingCompleted = true)
+        )
+        val vm = createViewModel()
+        advanceUntilIdle()
+
+        vm.startVoiceSession()
+        advanceUntilIdle()
+        assertEquals(VoiceSessionState.LISTENING, vm.uiState.value.sessionState)
+
+        vm.onAppBackgrounded()
+        advanceUntilIdle()
+        assertEquals(VoiceSessionState.IDLE, vm.uiState.value.sessionState)
+        assertTrue(liveSession.stoppedCount >= 1)
     }
 
     // --- Fakes ---
@@ -472,7 +553,12 @@ class MainViewModelTest {
 
         override fun currentSnapshot(): ScreenContextSnapshot = _snapshot.value
 
-        override suspend fun requestInsertText(subject: String?, body: String): InsertionResult {
+        override suspend fun requestInsertText(
+            subject: String?,
+            body: String,
+            pinnedTarget: PinnedInsertionTarget?,
+            preferFocusedFieldOnly: Boolean
+        ): InsertionResult {
             lastInsertedSubject = subject
             lastInsertedBody = body
             return InsertionResult.INSERTED_DIRECTLY

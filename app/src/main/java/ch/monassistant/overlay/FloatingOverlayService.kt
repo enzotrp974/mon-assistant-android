@@ -293,10 +293,16 @@ class FloatingOverlayService : Service() {
         mode = OverlayMode.HOLDING
         vibrateHoldFeedback()
 
+        val screenProvider = MonAssistantRuntime.screenProvider()
+        screenProvider.refreshCurrentSnapshot()
+        val pinnedTarget = screenProvider.pinCurrentTarget()
+        val launchToken = MonAssistantRuntime.issueInternalLaunchToken(pinnedTarget)
+
         val intent = Intent(this, MainActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
             putExtra(LaunchIntents.EXTRA_LAUNCH_MODE, LaunchIntents.MODE_LIVE_CONTEXT)
             putExtra(LaunchIntents.EXTRA_AUTO_START, true)
+            putExtra(LaunchIntents.EXTRA_INTERNAL_LAUNCH_TOKEN, launchToken)
         }
         try {
             startActivity(intent)
@@ -335,7 +341,9 @@ class FloatingOverlayService : Service() {
         mode = OverlayMode.EXPRESS_LISTENING
         renderExpressListeningState()
 
-        ensureForeground(withMicrophone = hasRecordAudioPermission())
+        val screenProvider = MonAssistantRuntime.screenProvider()
+        val initialSnapshot = screenProvider.refreshCurrentSnapshot()
+        val pinnedTarget = screenProvider.pinCurrentTarget()
 
         val recorder = ExpressAudioRecorder(this)
         expressRecorder = recorder
@@ -348,7 +356,6 @@ class FloatingOverlayService : Service() {
                     }
                 }
 
-                ensureForeground(withMicrophone = false)
                 if (!isActive) return@launch
 
                 when (capture) {
@@ -369,16 +376,19 @@ class FloatingOverlayService : Service() {
                             showTransientExpressMessage("Je n'ai rien entendu", 1_600L)
                             return@launch
                         }
-                        processCapturedAudio(capture.pcm16kBytes)
+                        processCapturedAudio(capture.pcm16kBytes, initialSnapshot, pinnedTarget)
                     }
                 }
             } catch (_: CancellationException) {
-                ensureForeground(withMicrophone = false)
             }
         }
     }
 
-    private suspend fun processCapturedAudio(pcm16kBytes: ByteArray) {
+    private suspend fun processCapturedAudio(
+        pcm16kBytes: ByteArray,
+        snapshot: ch.monassistant.core.model.ScreenContextSnapshot,
+        pinnedTarget: ch.monassistant.core.model.PinnedInsertionTarget?
+    ) {
         mode = OverlayMode.EXPRESS_PROCESSING
         renderExpressProcessingState()
 
@@ -389,7 +399,6 @@ class FloatingOverlayService : Service() {
         }
 
         val screenProvider = MonAssistantRuntime.screenProvider()
-        val snapshot = screenProvider.currentSnapshot()
         val profile = MonAssistantRuntime.memoryRepository?.getProfile() ?: UserProfile()
         val memories = MonAssistantRuntime.memoryRepository?.getMemories() ?: emptyList()
 
@@ -400,19 +409,42 @@ class FloatingOverlayService : Service() {
             memories = memories
         )
 
-        val cleanText = result.getOrNull()?.trim().orEmpty()
         if (result.isFailure) {
-            showTransientExpressMessage("Erreur réseau — réessaie", 2_000L)
+            showTransientExpressMessage(classifyExpressError(result.exceptionOrNull()), 2_200L)
             return
         }
+        val cleanText = result.getOrNull()?.trim().orEmpty()
         if (cleanText.isBlank()) {
             showTransientExpressMessage("Je n'ai rien compris", 1_600L)
             return
         }
 
-        // Insert corrected text without ever clicking Send.
-        screenProvider.requestInsertText(subject = null, body = cleanText)
-        showUndoChip()
+        // Insert corrected text into the exact pinned target field without ever clicking Send.
+        val insertionResult = screenProvider.requestInsertText(
+            subject = null,
+            body = cleanText,
+            pinnedTarget = pinnedTarget,
+            preferFocusedFieldOnly = true
+        )
+        when (insertionResult) {
+            ch.monassistant.core.model.InsertionResult.INSERTED_DIRECTLY,
+            ch.monassistant.core.model.InsertionResult.INSERTED_VIA_PASTE -> showUndoChip()
+            ch.monassistant.core.model.InsertionResult.COPIED_ONLY ->
+                showTransientExpressMessage("Copié dans le presse-papiers", 2_200L)
+            ch.monassistant.core.model.InsertionResult.FAILED ->
+                showTransientExpressMessage("Collage impossible", 2_000L)
+        }
+    }
+
+    private fun classifyExpressError(error: Throwable?): String {
+        val msg = error?.message?.lowercase().orEmpty()
+        return when {
+            msg.contains("clé") || msg.contains("401") || msg.contains("403") || msg.contains("api key") ->
+                "Clé API refusée"
+            msg.contains("429") || msg.contains("quota") ->
+                "Limite Gemini atteinte"
+            else -> "Erreur réseau — réessaie"
+        }
     }
 
     private fun showUndoChip() {
@@ -592,12 +624,7 @@ class FloatingOverlayService : Service() {
     private fun ensureForeground(withMicrophone: Boolean) {
         val notification = buildOverlayNotification()
         val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            if (withMicrophone && hasRecordAudioPermission()) {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-            } else {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-            }
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
         } else {
             0
         }
@@ -605,14 +632,6 @@ class FloatingOverlayService : Service() {
         try {
             ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
         } catch (_: SecurityException) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                ServiceCompat.startForeground(
-                    this,
-                    NOTIFICATION_ID,
-                    notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-                )
-            }
         }
     }
 
@@ -679,9 +698,14 @@ class FloatingOverlayService : Service() {
     private fun topSafeY(bounds: ScreenBounds): Int = bounds.topInset + dpToPx(12)
 
     private fun maxAboveKeyboardBubbleY(bounds: ScreenBounds, viewHeightPx: Int): Int {
-        val keyboardTopEstimate = (bounds.height * KEYBOARD_TOP_RATIO).toInt()
+        val measuredImeTop = MonAssistantRuntime.overlayImeTopPx.value
+        val keyboardTop = if (measuredImeTop in (bounds.height / 4)..(bounds.height - dpToPx(80))) {
+            measuredImeTop
+        } else {
+            (bounds.height * KEYBOARD_TOP_RATIO).toInt()
+        }
         val minY = topSafeY(bounds)
-        return (keyboardTopEstimate - viewHeightPx - dpToPx(10)).coerceAtLeast(minY)
+        return (keyboardTop - viewHeightPx - dpToPx(10)).coerceAtLeast(minY)
     }
 
     private fun bubbleSizePx(): Int = dpToPx(68)

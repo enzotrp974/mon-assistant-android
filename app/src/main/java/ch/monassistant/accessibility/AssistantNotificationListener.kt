@@ -61,6 +61,7 @@ class AssistantNotificationListener : NotificationListenerService() {
         }
 
         if (sender.isBlank() && body.isBlank()) return
+        if (NotificationFilter.shouldIgnoreNotification(pkg, sender, body)) return
 
         MonAssistantRuntime.notificationBuffer.record(
             NotificationSnippet(

@@ -21,8 +21,7 @@ import java.util.concurrent.ConcurrentHashMap
  * crashing app startup or ever persisting secrets in plaintext.
  */
 class EncryptedApiKeyStore(
-    context: Context,
-    private val fallbackDefaultKey: String = ""
+    context: Context
 ) : SecureKeyStore {
 
     private val appContext: Context = context.applicationContext ?: context
@@ -37,12 +36,7 @@ class EncryptedApiKeyStore(
     private var prefs: SharedPreferences = createPreferencesWithRecovery()
 
     override fun getApiKey(): String = synchronized(lock) {
-        val stored = readStringLocked(KEY_GEMINI_API_KEY)?.trim().orEmpty()
-        if (stored.isNotEmpty()) {
-            stored
-        } else {
-            fallbackDefaultKey.trim()
-        }
+        readStringLocked(KEY_GEMINI_API_KEY)?.trim().orEmpty()
     }
 
     override fun saveApiKey(apiKey: String) = synchronized(lock) {

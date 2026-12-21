@@ -190,15 +190,25 @@ object LiveProtocolParser {
         }
     }
 
+    fun buildFunctionDeclarationsOnlyToolsJsonArray(): JsonArray {
+        val allTools = buildLiveToolsJsonArray()
+        return buildJsonArray {
+            allTools.forEach { el ->
+                val obj = el as? JsonObject ?: return@forEach
+                if (obj.containsKey("functionDeclarations")) {
+                    add(obj)
+                }
+            }
+        }
+    }
+
     fun buildRealtimeAudioInput(pcm16kBytes: ByteArray): String {
         val base64Audio = Base64.getEncoder().encodeToString(pcm16kBytes)
         val payload = buildJsonObject {
             put("realtimeInput", buildJsonObject {
-                put("mediaChunks", buildJsonArray {
-                    add(buildJsonObject {
-                        put("mimeType", "audio/pcm;rate=16000")
-                        put("data", base64Audio)
-                    })
+                put("audio", buildJsonObject {
+                    put("mimeType", "audio/pcm;rate=16000")
+                    put("data", base64Audio)
                 })
             })
         }

@@ -1,19 +1,9 @@
-import java.util.Properties
-
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
     id("org.jetbrains.kotlin.plugin.serialization")
 }
-
-val localProps = Properties().apply {
-    val file = rootProject.file("local.properties")
-    if (file.exists()) {
-        file.inputStream().use { load(it) }
-    }
-}
-val localGeminiKey: String = localProps.getProperty("GEMINI_API_KEY", "").trim()
 
 android {
     namespace = "ch.monassistant"
@@ -30,7 +20,6 @@ android {
         vectorDrawables {
             useSupportLibrary = true
         }
-        buildConfigField("String", "LOCAL_DEFAULT_GEMINI_KEY", "\"${localGeminiKey.replace("\"", "\\\"")}\"")
     }
 
     buildTypes {

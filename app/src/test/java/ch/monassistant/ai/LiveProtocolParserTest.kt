@@ -54,11 +54,11 @@ class LiveProtocolParserTest {
     fun `buildRealtimeAudioInput encodes pcm16k chunk as base64`() {
         val pcm = byteArrayOf(1, 2, 3, 4, -5, -6)
         val raw = LiveProtocolParser.buildRealtimeAudioInput(pcm)
-        val chunk = Json.parseToJsonElement(raw).jsonObject["realtimeInput"]!!
-            .jsonObject["mediaChunks"]!!.jsonArray[0].jsonObject
+        val audio = Json.parseToJsonElement(raw).jsonObject["realtimeInput"]!!
+            .jsonObject["audio"]!!.jsonObject
 
-        assertEquals("audio/pcm;rate=16000", chunk["mimeType"]!!.jsonPrimitive.content)
-        val decoded = Base64.getDecoder().decode(chunk["data"]!!.jsonPrimitive.content)
+        assertEquals("audio/pcm;rate=16000", audio["mimeType"]!!.jsonPrimitive.content)
+        val decoded = Base64.getDecoder().decode(audio["data"]!!.jsonPrimitive.content)
         assertArrayEquals(pcm, decoded)
     }
 

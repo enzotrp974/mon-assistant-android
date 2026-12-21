@@ -25,7 +25,7 @@ Application Android vocale pensée pour aider un proche qui ne sait pas écrire 
 ```
 
 L'APK généré se trouve dans `app/build/outputs/apk/debug/app-debug.apk`.
-Optionnel (build local privé uniquement, ignoré par Git) : ajouter `GEMINI_API_KEY=...` dans `local.properties` pour pré-remplir la clé lors des tests locaux.
+La clé API Gemini se configure uniquement dans l'application (collage en 1 appui ou scan QR code) et reste stockée exclusivement dans le coffre chiffré Android Keystore de l'appareil.
 
 ## Documentation
 

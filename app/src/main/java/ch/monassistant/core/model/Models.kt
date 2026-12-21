@@ -135,14 +135,24 @@ data class KaraokeState(
 )
 
 @Serializable
+data class PinnedInsertionTarget(
+    val packageName: String,
+    val fieldViewId: String = "",
+    val fieldHintOrDesc: String = "",
+    val initialDraftText: String = "",
+    val windowFingerprint: String = "",
+    val capturedAtMs: Long = System.currentTimeMillis()
+)
+
+@Serializable
 data class GeminiModelConfig(
     val liveModel: String = DEFAULT_LIVE_MODEL,
     val fastModel: String = DEFAULT_FAST_MODEL,
     val voiceName: String = DEFAULT_VOICE_NAME
 ) {
     companion object {
-        const val DEFAULT_LIVE_MODEL = "models/gemini-live-1"
-        const val DEFAULT_FAST_MODEL = "gemini-4-hydrogen"
+        const val DEFAULT_LIVE_MODEL = "models/gemini-2.5-flash-native-audio-preview-09-2025"
+        const val DEFAULT_FAST_MODEL = "gemini-2.5-flash"
         const val DEFAULT_VOICE_NAME = "Aoede"
         val SUPPORTED_VOICES = listOf("Aoede", "Kore", "Puck", "Charon", "Fenrir")
     }

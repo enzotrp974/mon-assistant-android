@@ -99,12 +99,12 @@ fun DadOnboardingScreen(
                     .fillMaxWidth()
                     .verticalScroll(rememberScrollState()),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(16.dp)
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 VoiceOrb(
                     sessionState = if (isReadingWelcome) VoiceSessionState.SPEAKING else VoiceSessionState.IDLE,
                     audioLevel = 0f,
-                    coreSize = 84.dp
+                    coreSize = 68.dp
                 )
 
                 Text(

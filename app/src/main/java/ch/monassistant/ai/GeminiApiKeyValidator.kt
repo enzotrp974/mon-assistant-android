@@ -38,40 +38,53 @@ class GeminiApiKeyValidator(
         }
 
         return withContext(Dispatchers.IO) {
-            val request = Request.Builder()
-                .url(MODELS_ENDPOINT)
-                .get()
-                .header("x-goog-api-key", cleanKey)
-                .build()
-
             try {
-                httpClient.newCall(request).execute().use { response ->
-                    val body = response.body?.string().orEmpty()
-                    when {
-                        response.isSuccessful -> {
-                            val models = parseModelsResponse(body)
-                            val selection = selectBestModels(models)
-                            ApiKeyValidationResult(
-                                isValid = true,
-                                detectedLiveModel = selection.liveModel,
-                                detectedFastModel = selection.fastModel,
-                                message = "Clé valide ! Modèles prêts (${selection.fastModel} et ${selection.liveModel.removePrefix("models/")})."
-                            )
-                        }
-                        response.code == 400 || response.code == 401 || response.code == 403 -> {
-                            ApiKeyValidationResult(
-                                isValid = false,
-                                message = "Clé API invalide ou refusée par Google (code ${response.code})."
-                            )
-                        }
-                        else -> {
-                            ApiKeyValidationResult(
-                                isValid = false,
-                                message = "Impossible de vérifier la clé pour le moment (code ${response.code})."
-                            )
+                val allModels = mutableListOf<RemoteGeminiModel>()
+                var pageToken: String? = null
+                var pageCount = 0
+
+                while (pageCount < MAX_MODEL_PAGES) {
+                    pageCount++
+                    val pageUrl = buildModelsPageUrl(pageToken)
+                    val request = Request.Builder()
+                        .url(pageUrl)
+                        .get()
+                        .header("x-goog-api-key", cleanKey)
+                        .build()
+
+                    val pageResult = httpClient.newCall(request).execute().use { response ->
+                        val body = response.body?.string().orEmpty()
+                        when {
+                            response.isSuccessful -> {
+                                allModels += parseModelsResponse(body)
+                                Pair(true, extractNextPageToken(body))
+                            }
+                            response.code == 400 || response.code == 401 || response.code == 403 -> {
+                                return@withContext ApiKeyValidationResult(
+                                    isValid = false,
+                                    message = "Clé API invalide ou refusée par Google (code ${response.code})."
+                                )
+                            }
+                            else -> {
+                                return@withContext ApiKeyValidationResult(
+                                    isValid = false,
+                                    message = "Impossible de vérifier la clé pour le moment (code ${response.code})."
+                                )
+                            }
                         }
                     }
+
+                    pageToken = pageResult.second
+                    if (pageToken.isNullOrBlank()) break
                 }
+
+                val selection = selectBestModels(allModels)
+                ApiKeyValidationResult(
+                    isValid = true,
+                    detectedLiveModel = selection.liveModel,
+                    detectedFastModel = selection.fastModel,
+                    message = "Clé valide ! Modèles prêts (${selection.fastModel} et ${selection.liveModel.removePrefix("models/")})."
+                )
             } catch (_: IOException) {
                 ApiKeyValidationResult(
                     isValid = false,
@@ -93,6 +106,21 @@ class GeminiApiKeyValidator(
 
     companion object {
         private const val MODELS_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models"
+        private const val MAX_MODEL_PAGES = 5
+
+        internal fun buildModelsPageUrl(pageToken: String?): String {
+            return if (pageToken.isNullOrBlank()) {
+                "$MODELS_ENDPOINT?pageSize=1000"
+            } else {
+                "$MODELS_ENDPOINT?pageSize=1000&pageToken=$pageToken"
+            }
+        }
+
+        internal fun extractNextPageToken(rawJson: String): String? {
+            val root = runCatching { json.parseToJsonElement(rawJson).jsonObject }.getOrNull()
+                ?: return null
+            return (root["nextPageToken"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf { it.isNotBlank() }
+        }
 
         private val LIVE_PRIORITY = listOf(
             "gemini-live-1",
