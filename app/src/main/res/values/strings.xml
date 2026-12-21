@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Mon Assistant</string>
+    <string name="accessibility_service_label">Mon Assistant — Contexte et collage</string>
+    <string name="accessibility_service_description">Affiche la bulle uniquement quand le clavier est ouvert, comprend le message à l\'écran et colle le texte corrigé sans jamais envoyer tout seul.</string>
+    <string name="notification_listener_label">Mon Assistant — Messages reçus</string>
+    <string name="overlay_channel_name">Bulle Mon Assistant</string>
+    <string name="overlay_notification_title">Mon Assistant est prêt</string>
+    <string name="overlay_notification_text">La bulle apparaît uniquement quand le clavier s\'ouvre.</string>
+</resources>

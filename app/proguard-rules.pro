@@ -1,0 +1,5 @@
+-keepattributes *Annotation*, Signature, InnerClasses, EnclosingMethod
+-keep class ch.monassistant.core.model.** { *; }
+-keep class ch.monassistant.ai.** { *; }
+-dontwarn okhttp3.**
+-dontwarn okio.**
