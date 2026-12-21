@@ -1,0 +1,720 @@
+package ch.monassistant.ui
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import ch.monassistant.core.contracts.GeminiKeyValidator
+import ch.monassistant.core.contracts.KaraokeReader
+import ch.monassistant.core.contracts.LiveAssistantSession
+import ch.monassistant.core.contracts.MemoryRepository
+import ch.monassistant.core.contracts.ScreenContextProvider
+import ch.monassistant.core.contracts.SecureKeyStore
+import ch.monassistant.core.model.ApiKeyValidationResult
+import ch.monassistant.core.model.AppContextKind
+import ch.monassistant.core.model.DraftLanguage
+import ch.monassistant.core.model.DraftMessage
+import ch.monassistant.core.model.GeminiModelConfig
+import ch.monassistant.core.model.InsertionResult
+import ch.monassistant.core.model.KaraokeState
+import ch.monassistant.core.model.MemoryEntry
+import ch.monassistant.core.model.PermissionSnapshot
+import ch.monassistant.core.model.ScreenContextSnapshot
+import ch.monassistant.core.model.UserProfile
+import ch.monassistant.core.model.VoiceSessionState
+import ch.monassistant.core.model.VoiceUiEvent
+import ch.monassistant.core.runtime.LaunchIntents
+import ch.monassistant.core.runtime.MonAssistantRuntime
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+enum class AppRoute {
+    LOADING,
+    ENZO_SETUP,
+    DAD_ONBOARDING,
+    ASSISTANT_MAIN
+}
+
+enum class AssistantScreenMode {
+    CONVERSATION,
+    DRAFT_REVIEW
+}
+
+data class MainUiState(
+    val route: AppRoute = AppRoute.LOADING,
+    val profile: UserProfile = UserProfile(),
+    val memories: List<MemoryEntry> = emptyList(),
+    val recentDrafts: List<DraftMessage> = emptyList(),
+    val permissions: PermissionSnapshot = PermissionSnapshot(),
+    val apiKeyInput: String = "",
+    val hasSavedApiKey: Boolean = false,
+    val modelConfig: GeminiModelConfig = GeminiModelConfig(),
+    val isValidatingKey: Boolean = false,
+    val keyValidationResult: ApiKeyValidationResult? = null,
+    val assistantMode: AssistantScreenMode = AssistantScreenMode.CONVERSATION,
+    val isSoundEnabled: Boolean = true,
+    val sessionState: VoiceSessionState = VoiceSessionState.IDLE,
+    val audioLevel: Float = 0f,
+    val lastUserTranscript: String = "",
+    val lastAssistantMessage: String = "",
+    val webVerificationQuery: String? = null,
+    val sessionErrorMessage: String? = null,
+    val fallbackNotice: String? = null,
+    val activeContext: ScreenContextSnapshot = ScreenContextSnapshot(),
+    val isContextDismissed: Boolean = false,
+    val currentDraft: DraftMessage? = null,
+    val karaokeState: KaraokeState = KaraokeState(),
+    val insertionFeedback: String? = null,
+    val showHiddenSettings: Boolean = false,
+    val showRecentDrafts: Boolean = false,
+    val shouldFinishToTargetApp: Boolean = false
+)
+
+class MainViewModel(
+    private val keyStore: SecureKeyStore?,
+    private val memoryRepository: MemoryRepository?,
+    private val keyValidator: GeminiKeyValidator?,
+    private val karaokeReader: KaraokeReader?,
+    private val liveSessionFactory: (() -> LiveAssistantSession)?,
+    private val screenProviderResolver: () -> ScreenContextProvider
+) : ViewModel() {
+
+    constructor() : this(
+        keyStore = MonAssistantRuntime.keyStore,
+        memoryRepository = MonAssistantRuntime.memoryRepository,
+        keyValidator = MonAssistantRuntime.keyValidator,
+        karaokeReader = MonAssistantRuntime.karaokeReader,
+        liveSessionFactory = MonAssistantRuntime.liveSessionFactory,
+        screenProviderResolver = { MonAssistantRuntime.screenProvider() }
+    )
+
+    private val _uiState = MutableStateFlow(MainUiState())
+    val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
+
+    private var activeLiveSession: LiveAssistantSession? = null
+    private var sessionCollectionJob: Job? = null
+    private var pendingAutoStart: Boolean = false
+
+    init {
+        val savedKey = keyStore?.getApiKey().orEmpty()
+        val savedConfig = keyStore?.getModelConfig() ?: GeminiModelConfig()
+        _uiState.update {
+            it.copy(
+                apiKeyInput = savedKey,
+                hasSavedApiKey = keyStore?.hasApiKey() == true || savedKey.isNotBlank(),
+                modelConfig = savedConfig
+            )
+        }
+
+        observePersistence()
+        observeKaraoke()
+    }
+
+    private fun observePersistence() {
+        val repo = memoryRepository
+        if (repo == null) {
+            _uiState.update { state ->
+                state.copy(route = resolveRoute(state.profile))
+            }
+            return
+        }
+
+        viewModelScope.launch {
+            val initialProfile = runCatching { repo.getProfile() }.getOrDefault(UserProfile())
+            applyProfile(initialProfile)
+            repo.profileFlow.collect { profile ->
+                applyProfile(profile)
+            }
+        }
+
+        viewModelScope.launch {
+            repo.memoriesFlow.collect { entries ->
+                _uiState.update { it.copy(memories = entries) }
+            }
+        }
+
+        viewModelScope.launch {
+            repo.recentDraftsFlow.collect { drafts ->
+                _uiState.update { it.copy(recentDrafts = drafts.take(10)) }
+            }
+        }
+    }
+
+    private fun observeKaraoke() {
+        val reader = karaokeReader ?: return
+        viewModelScope.launch {
+            reader.stateFlow.collect { karaoke ->
+                _uiState.update { it.copy(karaokeState = karaoke) }
+            }
+        }
+    }
+
+    private fun applyProfile(profile: UserProfile) {
+        val newRoute = resolveRoute(profile)
+        _uiState.update { current ->
+            current.copy(
+                profile = profile,
+                route = newRoute
+            )
+        }
+        if (pendingAutoStart && newRoute == AppRoute.ASSISTANT_MAIN) {
+            pendingAutoStart = false
+            startVoiceSession()
+        }
+    }
+
+    private fun resolveRoute(profile: UserProfile): AppRoute {
+        return when {
+            !profile.enzoSetupCompleted -> AppRoute.ENZO_SETUP
+            !profile.dadOnboardingCompleted -> AppRoute.DAD_ONBOARDING
+            else -> AppRoute.ASSISTANT_MAIN
+        }
+    }
+
+    fun onLaunchIntent(
+        mode: String?,
+        autoStart: Boolean,
+        explicitSnapshot: ScreenContextSnapshot? = null
+    ) {
+        val snapshot = when (mode) {
+            LaunchIntents.MODE_LIVE_CONTEXT -> {
+                explicitSnapshot ?: pickBestContextSnapshot()
+            }
+            LaunchIntents.MODE_STANDALONE -> {
+                explicitSnapshot ?: ScreenContextSnapshot(kind = AppContextKind.STANDALONE)
+            }
+            else -> {
+                explicitSnapshot ?: ScreenContextSnapshot(kind = AppContextKind.STANDALONE)
+            }
+        }
+
+        _uiState.update {
+            it.copy(
+                activeContext = snapshot,
+                isContextDismissed = false,
+                insertionFeedback = null,
+                shouldFinishToTargetApp = false
+            )
+        }
+
+        if (autoStart) {
+            if (_uiState.value.route == AppRoute.ASSISTANT_MAIN) {
+                pendingAutoStart = false
+                startVoiceSession()
+            } else {
+                pendingAutoStart = true
+            }
+        }
+    }
+
+    private fun pickBestContextSnapshot(): ScreenContextSnapshot {
+        val providerSnap = screenProviderResolver().currentSnapshot()
+        val runtimeSnap = MonAssistantRuntime.latestContextSnapshot.value
+        return when {
+            providerSnap.capturedAtMs >= runtimeSnap.capturedAtMs && providerSnap.hasTargetField -> providerSnap
+            runtimeSnap.hasTargetField -> runtimeSnap
+            else -> providerSnap
+        }
+    }
+
+    fun refreshPermissions(snapshot: PermissionSnapshot) {
+        _uiState.update { it.copy(permissions = snapshot) }
+    }
+
+    // --- Enzo Setup & Key Management ---
+
+    fun updateApiKeyInput(value: String) {
+        _uiState.update {
+            it.copy(
+                apiKeyInput = value,
+                keyValidationResult = null
+            )
+        }
+    }
+
+    fun validateAndSaveApiKey() {
+        val key = _uiState.value.apiKeyInput.trim()
+        if (key.isEmpty()) {
+            _uiState.update {
+                it.copy(
+                    keyValidationResult = ApiKeyValidationResult(
+                        isValid = false,
+                        message = "Colle ou scanne d'abord la clé API Gemini."
+                    )
+                )
+            }
+            return
+        }
+
+        val validator = keyValidator
+        if (validator == null) {
+            keyStore?.saveApiKey(key)
+            _uiState.update {
+                it.copy(
+                    hasSavedApiKey = true,
+                    keyValidationResult = ApiKeyValidationResult(
+                        isValid = true,
+                        detectedLiveModel = it.modelConfig.liveModel,
+                        detectedFastModel = it.modelConfig.fastModel,
+                        message = "Clé enregistrée localement."
+                    )
+                )
+            }
+            return
+        }
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(isValidatingKey = true, keyValidationResult = null) }
+            val result = runCatching { validator.validateAndDetectModels(key) }
+                .getOrElse { error ->
+                    ApiKeyValidationResult(
+                        isValid = false,
+                        message = error.message ?: "Impossible de vérifier la clé."
+                    )
+                }
+
+            if (result.isValid) {
+                keyStore?.saveApiKey(key)
+                val updatedConfig = _uiState.value.modelConfig.copy(
+                    liveModel = result.detectedLiveModel,
+                    fastModel = result.detectedFastModel
+                )
+                keyStore?.saveModelConfig(updatedConfig)
+                _uiState.update {
+                    it.copy(
+                        isValidatingKey = false,
+                        hasSavedApiKey = true,
+                        modelConfig = updatedConfig,
+                        keyValidationResult = result
+                    )
+                }
+            } else {
+                _uiState.update {
+                    it.copy(
+                        isValidatingKey = false,
+                        keyValidationResult = result
+                    )
+                }
+            }
+        }
+    }
+
+    fun completeEnzoSetup() {
+        val updated = _uiState.value.profile.copy(enzoSetupCompleted = true)
+        saveProfileInternal(updated)
+    }
+
+    // --- Dad Onboarding ---
+
+    fun speakOnboardingWelcome(welcomeText: String) {
+        if (!_uiState.value.isSoundEnabled) return
+        karaokeReader?.speak(
+            text = welcomeText,
+            language = DraftLanguage.FRENCH,
+            rate = _uiState.value.profile.preferredSpeechRate
+        )
+    }
+
+    fun toggleOnboardingWelcome(welcomeText: String) {
+        if (_uiState.value.karaokeState.isSpeaking) {
+            karaokeReader?.stop()
+        } else {
+            karaokeReader?.speak(
+                text = welcomeText,
+                language = DraftLanguage.FRENCH,
+                rate = _uiState.value.profile.preferredSpeechRate
+            )
+        }
+    }
+
+    fun completeDadOnboarding(firstName: String, signature: String) {
+        karaokeReader?.stop()
+        val cleanFirstName = firstName.trim()
+        val cleanSignature = signature.trim()
+        val updated = _uiState.value.profile.copy(
+            firstName = cleanFirstName.ifBlank { _uiState.value.profile.firstName },
+            signature = cleanSignature.ifBlank { _uiState.value.profile.signature },
+            dadOnboardingCompleted = true
+        )
+        saveProfileInternal(updated)
+    }
+
+    fun resetDadOnboarding() {
+        karaokeReader?.stop()
+        stopVoiceSession()
+        val updated = _uiState.value.profile.copy(dadOnboardingCompleted = false)
+        saveProfileInternal(updated)
+        _uiState.update { it.copy(showHiddenSettings = false) }
+    }
+
+    fun reopenEnzoSetup() {
+        karaokeReader?.stop()
+        stopVoiceSession()
+        val updated = _uiState.value.profile.copy(enzoSetupCompleted = false)
+        saveProfileInternal(updated)
+        _uiState.update { it.copy(showHiddenSettings = false) }
+    }
+
+    // --- Sound & Live Voice Conversation ---
+
+    fun toggleSound() {
+        setSoundEnabled(!_uiState.value.isSoundEnabled)
+    }
+
+    fun setSoundEnabled(enabled: Boolean) {
+        _uiState.update { it.copy(isSoundEnabled = enabled) }
+        activeLiveSession?.setMuted(!enabled)
+        if (!enabled) {
+            karaokeReader?.stop()
+        }
+    }
+
+    fun startVoiceSession(initialDraftContext: DraftMessage? = null) {
+        val currentState = _uiState.value
+        val hasKey = keyStore?.hasApiKey() == true || currentState.hasSavedApiKey
+        if (!hasKey) {
+            _uiState.update {
+                it.copy(
+                    assistantMode = AssistantScreenMode.CONVERSATION,
+                    sessionState = VoiceSessionState.ERROR,
+                    sessionErrorMessage = "Aucune clé API Gemini configurée. Appuie longuement sur « Mon Assistant » pour l'ajouter."
+                )
+            }
+            return
+        }
+
+        val factory = liveSessionFactory
+        if (factory == null) {
+            _uiState.update {
+                it.copy(
+                    assistantMode = AssistantScreenMode.CONVERSATION,
+                    sessionState = VoiceSessionState.ERROR,
+                    sessionErrorMessage = "Le moteur vocal n'est pas encore prêt."
+                )
+            }
+            return
+        }
+
+        karaokeReader?.stop()
+        stopActiveSessionOnly()
+
+        val baseContext = if (currentState.isContextDismissed) {
+            ScreenContextSnapshot(kind = AppContextKind.STANDALONE)
+        } else {
+            currentState.activeContext
+        }
+        val sessionContext = if (initialDraftContext != null) {
+            baseContext.copy(
+                existingDraft = initialDraftContext.body,
+                existingSubject = initialDraftContext.subject.orEmpty()
+            )
+        } else {
+            baseContext
+        }
+
+        val session = factory.invoke()
+        activeLiveSession = session
+
+        _uiState.update {
+            it.copy(
+                assistantMode = AssistantScreenMode.CONVERSATION,
+                sessionState = VoiceSessionState.CONNECTING,
+                audioLevel = 0f,
+                webVerificationQuery = null,
+                sessionErrorMessage = null,
+                fallbackNotice = null,
+                insertionFeedback = null
+            )
+        }
+
+        sessionCollectionJob = viewModelScope.launch {
+            launch {
+                session.stateFlow.collect { voiceState ->
+                    _uiState.update { it.copy(sessionState = voiceState) }
+                }
+            }
+            launch {
+                session.audioLevelFlow.collect { level ->
+                    _uiState.update { it.copy(audioLevel = level.coerceIn(0f, 1f)) }
+                }
+            }
+            launch {
+                session.eventsFlow.collect { event ->
+                    handleVoiceEvent(event)
+                }
+            }
+        }
+
+        session.start(
+            context = sessionContext,
+            profile = currentState.profile,
+            memories = currentState.memories,
+            startMuted = !currentState.isSoundEnabled
+        )
+    }
+
+    private suspend fun handleVoiceEvent(event: VoiceUiEvent) {
+        when (event) {
+            is VoiceUiEvent.TranscriptUser -> {
+                _uiState.update {
+                    it.copy(
+                        lastUserTranscript = event.text,
+                        webVerificationQuery = null
+                    )
+                }
+            }
+
+            is VoiceUiEvent.TranscriptAssistant -> {
+                _uiState.update {
+                    it.copy(
+                        lastAssistantMessage = event.text,
+                        webVerificationQuery = null
+                    )
+                }
+            }
+
+            is VoiceUiEvent.WebVerificationStarted -> {
+                _uiState.update {
+                    it.copy(webVerificationQuery = event.query)
+                }
+            }
+
+            is VoiceUiEvent.ConnectionFallback -> {
+                _uiState.update {
+                    it.copy(fallbackNotice = event.reason)
+                }
+            }
+
+            is VoiceUiEvent.SessionError -> {
+                _uiState.update {
+                    it.copy(
+                        sessionState = VoiceSessionState.ERROR,
+                        sessionErrorMessage = event.message,
+                        webVerificationQuery = null
+                    )
+                }
+            }
+
+            is VoiceUiEvent.DraftProposed -> {
+                onDraftProposed(event.draft)
+            }
+        }
+    }
+
+    private suspend fun onDraftProposed(draft: DraftMessage) {
+        // Stop active mic streaming so Karaoke TTS never triggers acoustic echo
+        stopActiveSessionOnly()
+
+        runCatching { memoryRepository?.saveRecentDraft(draft) }
+        val updatedDrafts = listOf(draft) + _uiState.value.recentDrafts.filterNot { it.id == draft.id }
+
+        _uiState.update {
+            it.copy(
+                currentDraft = draft,
+                recentDrafts = updatedDrafts.take(10),
+                assistantMode = AssistantScreenMode.DRAFT_REVIEW,
+                sessionState = VoiceSessionState.IDLE,
+                audioLevel = 0f,
+                webVerificationQuery = null,
+                lastAssistantMessage = draft.spokenSummary.orEmpty().ifBlank { it.lastAssistantMessage },
+                insertionFeedback = null
+            )
+        }
+
+        if (_uiState.value.isSoundEnabled) {
+            karaokeReader?.speak(
+                text = draft.body,
+                language = draft.language,
+                rate = _uiState.value.profile.preferredSpeechRate
+            )
+        }
+    }
+
+    fun togglePauseSession() {
+        val session = activeLiveSession ?: return
+        val paused = _uiState.value.sessionState == VoiceSessionState.PAUSED
+        session.setPaused(!paused)
+    }
+
+    fun stopVoiceSession() {
+        stopActiveSessionOnly()
+        _uiState.update {
+            it.copy(
+                sessionState = VoiceSessionState.IDLE,
+                audioLevel = 0f,
+                webVerificationQuery = null
+            )
+        }
+    }
+
+    private fun stopActiveSessionOnly() {
+        sessionCollectionJob?.cancel()
+        sessionCollectionJob = null
+        activeLiveSession?.stop()
+        activeLiveSession = null
+    }
+
+    fun dismissContext() {
+        _uiState.update {
+            it.copy(
+                isContextDismissed = true,
+                activeContext = ScreenContextSnapshot(kind = AppContextKind.STANDALONE)
+            )
+        }
+    }
+
+    // --- Draft Review & Karaoke ---
+
+    fun toggleKaraokePlayback() {
+        val draft = _uiState.value.currentDraft ?: return
+        if (_uiState.value.karaokeState.isSpeaking) {
+            karaokeReader?.stop()
+        } else {
+            karaokeReader?.speak(
+                text = draft.body,
+                language = draft.language,
+                rate = _uiState.value.profile.preferredSpeechRate
+            )
+        }
+    }
+
+    fun openDraftReviewIfAvailable() {
+        if (_uiState.value.currentDraft == null) return
+        stopVoiceSession()
+        _uiState.update { it.copy(assistantMode = AssistantScreenMode.DRAFT_REVIEW) }
+    }
+
+    fun modifyDraftByVoice() {
+        val draft = _uiState.value.currentDraft
+        startVoiceSession(initialDraftContext = draft)
+    }
+
+    fun insertCurrentDraft() {
+        val draft = _uiState.value.currentDraft ?: return
+        karaokeReader?.stop()
+        viewModelScope.launch {
+            val result = runCatching {
+                screenProviderResolver().requestInsertText(draft.subject, draft.body)
+            }.getOrDefault(InsertionResult.FAILED)
+
+            when (result) {
+                InsertionResult.INSERTED_DIRECTLY,
+                InsertionResult.INSERTED_VIA_PASTE -> {
+                    _uiState.update {
+                        it.copy(
+                            insertionFeedback = "Texte collé !",
+                            shouldFinishToTargetApp = true
+                        )
+                    }
+                }
+                InsertionResult.COPIED_ONLY -> {
+                    _uiState.update {
+                        it.copy(insertionFeedback = "Copié dans le presse-papiers.")
+                    }
+                }
+                InsertionResult.FAILED -> {
+                    _uiState.update {
+                        it.copy(insertionFeedback = "Collage impossible ici, utilise Copier.")
+                    }
+                }
+            }
+        }
+    }
+
+    fun consumeFinishToTargetApp() {
+        _uiState.update { it.copy(shouldFinishToTargetApp = false) }
+    }
+
+    fun showInsertionFeedback(message: String) {
+        _uiState.update { it.copy(insertionFeedback = message) }
+    }
+
+    // --- Recent Drafts & Hidden Settings ---
+
+    fun setShowRecentDrafts(visible: Boolean) {
+        _uiState.update { it.copy(showRecentDrafts = visible) }
+    }
+
+    fun openRecentDraft(draft: DraftMessage) {
+        stopVoiceSession()
+        karaokeReader?.stop()
+        _uiState.update {
+            it.copy(
+                currentDraft = draft,
+                assistantMode = AssistantScreenMode.DRAFT_REVIEW,
+                showRecentDrafts = false,
+                insertionFeedback = null
+            )
+        }
+        if (_uiState.value.isSoundEnabled) {
+            karaokeReader?.speak(
+                text = draft.body,
+                language = draft.language,
+                rate = _uiState.value.profile.preferredSpeechRate
+            )
+        }
+    }
+
+    fun clearRecentDrafts() {
+        viewModelScope.launch {
+            runCatching { memoryRepository?.clearRecentDrafts() }
+            _uiState.update { it.copy(recentDrafts = emptyList()) }
+        }
+    }
+
+    fun setShowHiddenSettings(visible: Boolean) {
+        _uiState.update { it.copy(showHiddenSettings = visible) }
+    }
+
+    fun saveProfileSettings(updated: UserProfile) {
+        saveProfileInternal(updated)
+    }
+
+    fun updateModelConfig(config: GeminiModelConfig, speechRate: Float) {
+        keyStore?.saveModelConfig(config)
+        val updatedProfile = _uiState.value.profile.copy(
+            preferredVoiceName = config.voiceName,
+            preferredSpeechRate = speechRate
+        )
+        _uiState.update { it.copy(modelConfig = config) }
+        saveProfileInternal(updatedProfile)
+    }
+
+    fun upsertMemory(entry: MemoryEntry) {
+        viewModelScope.launch {
+            runCatching { memoryRepository?.upsertMemory(entry) }
+            _uiState.update { state ->
+                val withoutExisting = state.memories.filterNot { it.id == entry.id }
+                state.copy(memories = listOf(entry) + withoutExisting)
+            }
+        }
+    }
+
+    fun deleteMemory(id: String) {
+        viewModelScope.launch {
+            runCatching { memoryRepository?.deleteMemory(id) }
+            _uiState.update { state ->
+                state.copy(memories = state.memories.filterNot { it.id == id })
+            }
+        }
+    }
+
+    private fun saveProfileInternal(updated: UserProfile) {
+        _uiState.update {
+            it.copy(
+                profile = updated,
+                route = resolveRoute(updated)
+            )
+        }
+        viewModelScope.launch {
+            runCatching { memoryRepository?.saveProfile(updated) }
+        }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        stopActiveSessionOnly()
+    }
+}

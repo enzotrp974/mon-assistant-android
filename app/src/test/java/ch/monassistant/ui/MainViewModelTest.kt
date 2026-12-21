@@ -1,0 +1,445 @@
+package ch.monassistant.ui
+
+import ch.monassistant.core.contracts.GeminiKeyValidator
+import ch.monassistant.core.contracts.KaraokeReader
+import ch.monassistant.core.contracts.LiveAssistantSession
+import ch.monassistant.core.contracts.MemoryRepository
+import ch.monassistant.core.contracts.ScreenContextProvider
+import ch.monassistant.core.contracts.SecureKeyStore
+import ch.monassistant.core.model.ApiKeyValidationResult
+import ch.monassistant.core.model.AppContextKind
+import ch.monassistant.core.model.DraftLanguage
+import ch.monassistant.core.model.DraftMessage
+import ch.monassistant.core.model.GeminiModelConfig
+import ch.monassistant.core.model.InsertionResult
+import ch.monassistant.core.model.KaraokeState
+import ch.monassistant.core.model.MemoryEntry
+import ch.monassistant.core.model.ScreenContextSnapshot
+import ch.monassistant.core.model.UserProfile
+import ch.monassistant.core.model.VoiceSessionState
+import ch.monassistant.core.model.VoiceUiEvent
+import ch.monassistant.core.runtime.LaunchIntents
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class MainViewModelTest {
+
+    private val testDispatcher = StandardTestDispatcher()
+
+    private lateinit var keyStore: FakeSecureKeyStore
+    private lateinit var memoryRepo: FakeMemoryRepository
+    private lateinit var keyValidator: FakeGeminiKeyValidator
+    private lateinit var karaokeReader: FakeKaraokeReader
+    private lateinit var liveSession: FakeLiveAssistantSession
+    private lateinit var screenProvider: FakeScreenContextProvider
+
+    @Before
+    fun setUp() {
+        Dispatchers.setMain(testDispatcher)
+        keyStore = FakeSecureKeyStore(initialKey = "AIzaTestKey123")
+        memoryRepo = FakeMemoryRepository()
+        keyValidator = FakeGeminiKeyValidator()
+        karaokeReader = FakeKaraokeReader()
+        liveSession = FakeLiveAssistantSession()
+        screenProvider = FakeScreenContextProvider()
+    }
+
+    @After
+    fun tearDown() {
+        Dispatchers.resetMain()
+    }
+
+    private fun createViewModel(): MainViewModel {
+        return MainViewModel(
+            keyStore = keyStore,
+            memoryRepository = memoryRepo,
+            keyValidator = keyValidator,
+            karaokeReader = karaokeReader,
+            liveSessionFactory = { liveSession },
+            screenProviderResolver = { screenProvider }
+        )
+    }
+
+    @Test
+    fun `routing transitions cleanly from setup to onboarding to main`() = runTest {
+        val vm = createViewModel()
+        advanceUntilIdle()
+
+        assertEquals(AppRoute.ENZO_SETUP, vm.uiState.value.route)
+
+        vm.completeEnzoSetup()
+        advanceUntilIdle()
+        assertEquals(AppRoute.DAD_ONBOARDING, vm.uiState.value.route)
+        assertTrue(vm.uiState.value.profile.enzoSetupCompleted)
+
+        vm.completeDadOnboarding(firstName = "Carlos", signature = "Cordialement,\nCarlos")
+        advanceUntilIdle()
+        assertEquals(AppRoute.ASSISTANT_MAIN, vm.uiState.value.route)
+        assertTrue(vm.uiState.value.profile.dadOnboardingCompleted)
+        assertEquals("Carlos", vm.uiState.value.profile.firstName)
+        assertEquals("Cordialement,\nCarlos", vm.uiState.value.profile.signature)
+
+        vm.resetDadOnboarding()
+        advanceUntilIdle()
+        assertEquals(AppRoute.DAD_ONBOARDING, vm.uiState.value.route)
+        assertFalse(vm.uiState.value.profile.dadOnboardingCompleted)
+    }
+
+    @Test
+    fun `sound on triggers auto-karaoke and saves draft when DraftProposed`() = runTest {
+        memoryRepo.seedProfile(
+            UserProfile(
+                firstName = "Carlos",
+                enzoSetupCompleted = true,
+                dadOnboardingCompleted = true,
+                preferredSpeechRate = 0.92f
+            )
+        )
+        val vm = createViewModel()
+        advanceUntilIdle()
+
+        assertTrue(vm.uiState.value.isSoundEnabled)
+        vm.startVoiceSession()
+        advanceUntilIdle()
+
+        assertFalse(liveSession.lastStartMuted == true)
+
+        val draft = DraftMessage(
+            id = "draft-1",
+            subject = "Devis Immeuble Henry-Moussard",
+            body = "Bonjour Madame, je passerai mardi matin pour vérifier la façade.",
+            language = DraftLanguage.FRENCH
+        )
+        liveSession.emitEvent(VoiceUiEvent.DraftProposed(draft))
+        advanceUntilIdle()
+
+        assertEquals(AssistantScreenMode.DRAFT_REVIEW, vm.uiState.value.assistantMode)
+        assertEquals(draft, vm.uiState.value.currentDraft)
+        assertEquals(1, karaokeReader.speakCalls.size)
+        assertEquals(draft.body, karaokeReader.speakCalls.first().text)
+        assertEquals(0.92f, karaokeReader.speakCalls.first().rate, 0.001f)
+        assertEquals(1, vm.uiState.value.recentDrafts.size)
+        assertTrue(liveSession.stoppedCount >= 1)
+    }
+
+    @Test
+    fun `muted mode never triggers auto-karaoke on DraftProposed unless user taps read aloud`() = runTest {
+        memoryRepo.seedProfile(
+            UserProfile(
+                enzoSetupCompleted = true,
+                dadOnboardingCompleted = true
+            )
+        )
+        val vm = createViewModel()
+        advanceUntilIdle()
+
+        vm.setSoundEnabled(false)
+        assertFalse(vm.uiState.value.isSoundEnabled)
+
+        vm.startVoiceSession()
+        advanceUntilIdle()
+        assertEquals(true, liveSession.lastStartMuted)
+
+        val draft = DraftMessage(
+            id = "draft-muted",
+            body = "Bonjour, merci pour votre message. Je vous confirme le rendez-vous.",
+            language = DraftLanguage.FRENCH
+        )
+        liveSession.emitEvent(VoiceUiEvent.DraftProposed(draft))
+        advanceUntilIdle()
+
+        assertEquals(AssistantScreenMode.DRAFT_REVIEW, vm.uiState.value.assistantMode)
+        assertEquals(0, karaokeReader.speakCalls.size)
+
+        // Manual tap on "Lire à voix haute" works even while muted
+        vm.toggleKaraokePlayback()
+        advanceUntilIdle()
+        assertEquals(1, karaokeReader.speakCalls.size)
+        assertTrue(vm.uiState.value.karaokeState.isSpeaking)
+
+        // Tapping again ("Arrêter") stops playback
+        vm.toggleKaraokePlayback()
+        advanceUntilIdle()
+        assertFalse(vm.uiState.value.karaokeState.isSpeaking)
+    }
+
+    @Test
+    fun `muting mid-playback immediately stops karaoke and mutes live session`() = runTest {
+        memoryRepo.seedProfile(
+            UserProfile(enzoSetupCompleted = true, dadOnboardingCompleted = true)
+        )
+        val vm = createViewModel()
+        advanceUntilIdle()
+
+        vm.startVoiceSession()
+        advanceUntilIdle()
+        karaokeReader.speak("Lecture en cours", DraftLanguage.FRENCH, 0.94f)
+        advanceUntilIdle()
+        assertTrue(vm.uiState.value.karaokeState.isSpeaking)
+
+        vm.toggleSound()
+        advanceUntilIdle()
+
+        assertFalse(vm.uiState.value.isSoundEnabled)
+        assertTrue(liveSession.isMutedFlow.value)
+        assertFalse(vm.uiState.value.karaokeState.isSpeaking)
+    }
+
+    @Test
+    fun `insertCurrentDraft inserts subject and body and requests finish to target app`() = runTest {
+        memoryRepo.seedProfile(
+            UserProfile(enzoSetupCompleted = true, dadOnboardingCompleted = true)
+        )
+        val context = ScreenContextSnapshot(
+            packageName = "com.google.android.gm",
+            appLabel = "Gmail",
+            kind = AppContextKind.EMAIL_NEW,
+            hasEmptySubjectField = true,
+            capturedAtMs = 1000L
+        )
+        val vm = createViewModel()
+        advanceUntilIdle()
+
+        vm.onLaunchIntent(LaunchIntents.MODE_LIVE_CONTEXT, autoStart = false, explicitSnapshot = context)
+        vm.startVoiceSession()
+        advanceUntilIdle()
+
+        val draft = DraftMessage(
+            id = "d-insert",
+            subject = "Intervention mardi",
+            body = "Bonjour, je serai sur place à 9h00.",
+            language = DraftLanguage.FRENCH
+        )
+        liveSession.emitEvent(VoiceUiEvent.DraftProposed(draft))
+        advanceUntilIdle()
+
+        vm.insertCurrentDraft()
+        advanceUntilIdle()
+
+        assertEquals("Intervention mardi", screenProvider.lastInsertedSubject)
+        assertEquals("Bonjour, je serai sur place à 9h00.", screenProvider.lastInsertedBody)
+        assertTrue(vm.uiState.value.shouldFinishToTargetApp)
+    }
+
+    @Test
+    fun `modifyDraftByVoice restarts live session with current draft in context`() = runTest {
+        memoryRepo.seedProfile(
+            UserProfile(enzoSetupCompleted = true, dadOnboardingCompleted = true)
+        )
+        val vm = createViewModel()
+        advanceUntilIdle()
+
+        vm.startVoiceSession()
+        advanceUntilIdle()
+        val draft = DraftMessage(
+            id = "d-mod",
+            subject = "Objet initial",
+            body = "Corps initial du message.",
+            language = DraftLanguage.FRENCH
+        )
+        liveSession.emitEvent(VoiceUiEvent.DraftProposed(draft))
+        advanceUntilIdle()
+
+        vm.modifyDraftByVoice()
+        advanceUntilIdle()
+
+        assertEquals(AssistantScreenMode.CONVERSATION, vm.uiState.value.assistantMode)
+        assertEquals("Corps initial du message.", liveSession.lastStartedContext?.existingDraft)
+        assertEquals("Objet initial", liveSession.lastStartedContext?.existingSubject)
+    }
+
+    @Test
+    fun `validateAndSaveApiKey saves key and detected models when valid`() = runTest {
+        keyStore.clearApiKey()
+        keyValidator.nextResult = ApiKeyValidationResult(
+            isValid = true,
+            detectedLiveModel = "models/gemini-live-test",
+            detectedFastModel = "gemini-fast-test",
+            message = "Clé valide !"
+        )
+        val vm = createViewModel()
+        advanceUntilIdle()
+
+        vm.updateApiKeyInput("  AIzaValidKey999  ")
+        vm.validateAndSaveApiKey()
+        advanceUntilIdle()
+
+        assertTrue(vm.uiState.value.hasSavedApiKey)
+        assertEquals("AIzaValidKey999", keyStore.getApiKey())
+        assertEquals("models/gemini-live-test", keyStore.getModelConfig().liveModel)
+        assertEquals("gemini-fast-test", keyStore.getModelConfig().fastModel)
+    }
+
+    // --- Fakes ---
+
+    private class FakeSecureKeyStore(initialKey: String = "") : SecureKeyStore {
+        private var key: String = initialKey
+        private var config: GeminiModelConfig = GeminiModelConfig()
+
+        override fun getApiKey(): String = key
+        override fun saveApiKey(apiKey: String) { key = apiKey }
+        override fun clearApiKey() { key = "" }
+        override fun hasApiKey(): Boolean = key.isNotBlank()
+        override fun getModelConfig(): GeminiModelConfig = config
+        override fun saveModelConfig(config: GeminiModelConfig) { this.config = config }
+    }
+
+    private class FakeMemoryRepository : MemoryRepository {
+        private val _profile = MutableStateFlow(UserProfile())
+        private val _memories = MutableStateFlow<List<MemoryEntry>>(emptyList())
+        private val _drafts = MutableStateFlow<List<DraftMessage>>(emptyList())
+
+        override val profileFlow: Flow<UserProfile> = _profile.asStateFlow()
+        override val memoriesFlow: Flow<List<MemoryEntry>> = _memories.asStateFlow()
+        override val recentDraftsFlow: Flow<List<DraftMessage>> = _drafts.asStateFlow()
+
+        fun seedProfile(profile: UserProfile) {
+            _profile.value = profile
+        }
+
+        override suspend fun getProfile(): UserProfile = _profile.value
+        override suspend fun saveProfile(profile: UserProfile) {
+            _profile.value = profile
+        }
+
+        override suspend fun getMemories(): List<MemoryEntry> = _memories.value
+        override suspend fun upsertMemory(entry: MemoryEntry) {
+            _memories.value = listOf(entry) + _memories.value.filterNot { it.id == entry.id }
+        }
+
+        override suspend fun deleteMemory(id: String) {
+            _memories.value = _memories.value.filterNot { it.id == id }
+        }
+
+        override suspend fun saveRecentDraft(draft: DraftMessage) {
+            _drafts.value = (listOf(draft) + _drafts.value.filterNot { it.id == draft.id }).take(10)
+        }
+
+        override suspend fun getRecentDrafts(): List<DraftMessage> = _drafts.value
+        override suspend fun clearRecentDrafts() {
+            _drafts.value = emptyList()
+        }
+    }
+
+    private class FakeGeminiKeyValidator : GeminiKeyValidator {
+        var nextResult = ApiKeyValidationResult(isValid = true, message = "OK")
+        override suspend fun validateAndDetectModels(apiKey: String): ApiKeyValidationResult = nextResult
+    }
+
+    private class FakeKaraokeReader : KaraokeReader {
+        data class SpeakCall(val text: String, val language: DraftLanguage, val rate: Float)
+
+        private val _state = MutableStateFlow(KaraokeState())
+        override val stateFlow: StateFlow<KaraokeState> = _state.asStateFlow()
+
+        val speakCalls = mutableListOf<SpeakCall>()
+
+        override fun speak(text: String, language: DraftLanguage, rate: Float) {
+            speakCalls.add(SpeakCall(text, language, rate))
+            _state.value = KaraokeState(
+                isSpeaking = true,
+                text = text,
+                language = language,
+                highlightStart = 0,
+                highlightEnd = text.indexOf(' ').let { if (it > 0) it else text.length }
+            )
+        }
+
+        override fun stop() {
+            _state.value = _state.value.copy(isSpeaking = false, highlightStart = -1, highlightEnd = -1)
+        }
+
+        override fun shutdown() {
+            stop()
+        }
+    }
+
+    private class FakeLiveAssistantSession : LiveAssistantSession {
+        private val _state = MutableStateFlow(VoiceSessionState.IDLE)
+        private val _events = MutableSharedFlow<VoiceUiEvent>(extraBufferCapacity = 16)
+        private val _isMuted = MutableStateFlow(false)
+        private val _audioLevel = MutableStateFlow(0f)
+
+        override val stateFlow: StateFlow<VoiceSessionState> = _state.asStateFlow()
+        override val eventsFlow: SharedFlow<VoiceUiEvent> = _events.asSharedFlow()
+        override val isMutedFlow: StateFlow<Boolean> = _isMuted.asStateFlow()
+        override val audioLevelFlow: StateFlow<Float> = _audioLevel.asStateFlow()
+
+        var lastStartedContext: ScreenContextSnapshot? = null
+        var lastStartMuted: Boolean? = null
+        var stoppedCount: Int = 0
+
+        override fun start(
+            context: ScreenContextSnapshot,
+            profile: UserProfile,
+            memories: List<MemoryEntry>,
+            startMuted: Boolean
+        ) {
+            lastStartedContext = context
+            lastStartMuted = startMuted
+            _isMuted.value = startMuted
+            _state.value = VoiceSessionState.LISTENING
+        }
+
+        override fun sendTextTurn(text: String) = Unit
+
+        override fun setMuted(muted: Boolean) {
+            _isMuted.value = muted
+        }
+
+        override fun setPaused(paused: Boolean) {
+            _state.value = if (paused) VoiceSessionState.PAUSED else VoiceSessionState.LISTENING
+        }
+
+        override fun stop() {
+            stoppedCount++
+            _state.value = VoiceSessionState.IDLE
+        }
+
+        suspend fun emitEvent(event: VoiceUiEvent) {
+            _events.emit(event)
+        }
+    }
+
+    private class FakeScreenContextProvider : ScreenContextProvider {
+        private val _snapshot = MutableStateFlow(ScreenContextSnapshot())
+        private val _keyboardVisible = MutableStateFlow(false)
+        private val _sensitive = MutableStateFlow(false)
+
+        override val latestSnapshotFlow: StateFlow<ScreenContextSnapshot> = _snapshot.asStateFlow()
+        override val keyboardVisibleFlow: StateFlow<Boolean> = _keyboardVisible.asStateFlow()
+        override val sensitiveScreenFlow: StateFlow<Boolean> = _sensitive.asStateFlow()
+
+        var lastInsertedSubject: String? = null
+        var lastInsertedBody: String? = null
+
+        override fun currentSnapshot(): ScreenContextSnapshot = _snapshot.value
+
+        override suspend fun requestInsertText(subject: String?, body: String): InsertionResult {
+            lastInsertedSubject = subject
+            lastInsertedBody = body
+            return InsertionResult.INSERTED_DIRECTLY
+        }
+
+        override suspend fun requestUndoLastInsert(): Boolean = true
+    }
+}

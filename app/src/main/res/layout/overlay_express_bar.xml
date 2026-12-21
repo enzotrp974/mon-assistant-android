@@ -1,0 +1,130 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:clipChildren="false"
+    android:clipToPadding="false"
+    android:paddingHorizontal="12dp"
+    android:paddingVertical="6dp">
+
+    <LinearLayout
+        android:id="@+id/express_active_container"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:background="@drawable/overlay_bar_bg"
+        android:elevation="8dp"
+        android:gravity="center_vertical"
+        android:minHeight="60dp"
+        android:orientation="horizontal"
+        android:paddingHorizontal="10dp"
+        android:paddingVertical="6dp">
+
+        <ImageButton
+            android:id="@+id/express_btn_cancel"
+            android:layout_width="48dp"
+            android:layout_height="48dp"
+            android:background="@drawable/overlay_btn_cancel_bg"
+            android:contentDescription="Annuler"
+            android:padding="12dp"
+            android:scaleType="centerInside"
+            android:src="@drawable/overlay_ic_close" />
+
+        <FrameLayout
+            android:id="@+id/express_pulse_container"
+            android:layout_width="28dp"
+            android:layout_height="28dp"
+            android:layout_marginStart="8dp">
+
+            <View
+                android:id="@+id/express_pulse_halo"
+                android:layout_width="26dp"
+                android:layout_height="26dp"
+                android:layout_gravity="center"
+                android:alpha="0.22"
+                android:background="@drawable/overlay_pulse_dot" />
+
+            <View
+                android:id="@+id/express_pulse_dot"
+                android:layout_width="13dp"
+                android:layout_height="13dp"
+                android:layout_gravity="center"
+                android:background="@drawable/overlay_pulse_dot" />
+        </FrameLayout>
+
+        <ProgressBar
+            android:id="@+id/express_progress"
+            android:layout_width="24dp"
+            android:layout_height="24dp"
+            android:layout_marginStart="10dp"
+            android:indeterminateTint="#165B4C"
+            android:visibility="gone" />
+
+        <TextView
+            android:id="@+id/express_status_text"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:paddingHorizontal="8dp"
+            android:text="Je t'écoute..."
+            android:textColor="#1B1F1D"
+            android:textSize="17sp"
+            android:textStyle="bold" />
+
+        <LinearLayout
+            android:id="@+id/express_btn_stop"
+            android:layout_width="wrap_content"
+            android:layout_height="48dp"
+            android:background="@drawable/overlay_btn_primary_bg"
+            android:clickable="true"
+            android:contentDescription="Terminer et coller"
+            android:focusable="false"
+            android:gravity="center"
+            android:minWidth="56dp"
+            android:orientation="horizontal"
+            android:paddingHorizontal="14dp">
+
+            <ImageView
+                android:layout_width="18dp"
+                android:layout_height="18dp"
+                android:contentDescription="@null"
+                android:src="@drawable/overlay_ic_check" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:paddingStart="6dp"
+                android:text="OK"
+                android:textColor="#FFFDF9"
+                android:textSize="15sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+    </LinearLayout>
+
+    <LinearLayout
+        android:id="@+id/express_undo_container"
+        android:layout_width="wrap_content"
+        android:layout_height="56dp"
+        android:layout_gravity="center_horizontal"
+        android:background="@drawable/overlay_undo_bg"
+        android:clickable="true"
+        android:contentDescription="Annuler le dernier collage"
+        android:elevation="8dp"
+        android:focusable="false"
+        android:gravity="center"
+        android:orientation="horizontal"
+        android:paddingHorizontal="20dp"
+        android:visibility="gone">
+
+        <TextView
+            android:id="@+id/express_undo_text"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="Texte collé · ↩ Annuler"
+            android:textColor="#FDE68A"
+            android:textSize="17sp"
+            android:textStyle="bold" />
+    </LinearLayout>
+
+</FrameLayout>

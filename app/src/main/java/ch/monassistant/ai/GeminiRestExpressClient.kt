@@ -1,0 +1,256 @@
+package ch.monassistant.ai
+
+import ch.monassistant.core.contracts.ExpressAssistantClient
+import ch.monassistant.core.contracts.SecureKeyStore
+import ch.monassistant.core.model.MemoryEntry
+import ch.monassistant.core.model.ScreenContextSnapshot
+import ch.monassistant.core.model.UserProfile
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.put
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.IOException
+import java.util.Base64
+import java.util.concurrent.TimeUnit
+
+/**
+ * Pure Kotlin PCM 16 kHz 16-bit mono -> RIFF/WAVE container encoder.
+ */
+object WavEncoder {
+    private const val SAMPLE_RATE = 16_000
+    private const val CHANNELS = 1
+    private const val BITS_PER_SAMPLE = 16
+    private const val BYTE_RATE = SAMPLE_RATE * CHANNELS * (BITS_PER_SAMPLE / 8)
+    private const val BLOCK_ALIGN = CHANNELS * (BITS_PER_SAMPLE / 8)
+
+    fun pcm16kToWav(pcm16kBytes: ByteArray): ByteArray {
+        val dataSize = pcm16kBytes.size
+        val riffChunkSize = 36 + dataSize
+        val wav = ByteArray(44 + dataSize)
+
+        // "RIFF"
+        wav[0] = 'R'.code.toByte()
+        wav[1] = 'I'.code.toByte()
+        wav[2] = 'F'.code.toByte()
+        wav[3] = 'F'.code.toByte()
+        writeIntLe(wav, 4, riffChunkSize)
+
+        // "WAVE"
+        wav[8] = 'W'.code.toByte()
+        wav[9] = 'A'.code.toByte()
+        wav[10] = 'V'.code.toByte()
+        wav[11] = 'E'.code.toByte()
+
+        // "fmt "
+        wav[12] = 'f'.code.toByte()
+        wav[13] = 'm'.code.toByte()
+        wav[14] = 't'.code.toByte()
+        wav[15] = ' '.code.toByte()
+        writeIntLe(wav, 16, 16) // PCM subchunk size
+        writeShortLe(wav, 20, 1) // AudioFormat = 1 (PCM)
+        writeShortLe(wav, 22, CHANNELS)
+        writeIntLe(wav, 24, SAMPLE_RATE)
+        writeIntLe(wav, 28, BYTE_RATE)
+        writeShortLe(wav, 32, BLOCK_ALIGN)
+        writeShortLe(wav, 34, BITS_PER_SAMPLE)
+
+        // "data"
+        wav[36] = 'd'.code.toByte()
+        wav[37] = 'a'.code.toByte()
+        wav[38] = 't'.code.toByte()
+        wav[39] = 'a'.code.toByte()
+        writeIntLe(wav, 40, dataSize)
+
+        if (dataSize > 0) {
+            System.arraycopy(pcm16kBytes, 0, wav, 44, dataSize)
+        }
+        return wav
+    }
+
+    private fun writeIntLe(dest: ByteArray, offset: Int, value: Int) {
+        dest[offset] = (value and 0xFF).toByte()
+        dest[offset + 1] = ((value ushr 8) and 0xFF).toByte()
+        dest[offset + 2] = ((value ushr 16) and 0xFF).toByte()
+        dest[offset + 3] = ((value ushr 24) and 0xFF).toByte()
+    }
+
+    private fun writeShortLe(dest: ByteArray, offset: Int, value: Int) {
+        dest[offset] = (value and 0xFF).toByte()
+        dest[offset + 1] = ((value ushr 8) and 0xFF).toByte()
+    }
+}
+
+/**
+ * Gemini REST generateContent client for inline Express dictation and text cleanup.
+ * Uses x-goog-api-key header (never query parameter, never logged) and Google Search grounding.
+ */
+class GeminiRestExpressClient(
+    private val keyStore: SecureKeyStore,
+    private val httpClient: OkHttpClient = defaultOkHttpClient()
+) : ExpressAssistantClient {
+
+    override suspend fun transformAudio(
+        pcm16kBytes: ByteArray,
+        context: ScreenContextSnapshot,
+        profile: UserProfile,
+        memories: List<MemoryEntry>
+    ): Result<String> {
+        if (pcm16kBytes.isEmpty()) {
+            return Result.failure(IllegalArgumentException("Aucun son n'a été capturé."))
+        }
+        val wavBytes = WavEncoder.pcm16kToWav(pcm16kBytes)
+        val base64Wav = Base64.getEncoder().encodeToString(wavBytes)
+
+        val parts = buildJsonArray {
+            add(buildJsonObject {
+                put("inlineData", buildJsonObject {
+                    put("mimeType", "audio/wav")
+                    put("data", base64Wav)
+                })
+            })
+            add(buildJsonObject {
+                put("text", PromptBuilder.buildExpressUserPrompt(null))
+            })
+        }
+        val systemInstruction = PromptBuilder.buildExpressSystemInstruction(context, profile, memories)
+        return executeGenerateContent(systemInstruction, parts)
+    }
+
+    override suspend fun transformText(
+        spokenText: String,
+        context: ScreenContextSnapshot,
+        profile: UserProfile,
+        memories: List<MemoryEntry>
+    ): Result<String> {
+        if (spokenText.isBlank()) {
+            return Result.failure(IllegalArgumentException("Le texte est vide."))
+        }
+        val parts = buildJsonArray {
+            add(buildJsonObject {
+                put("text", PromptBuilder.buildExpressUserPrompt(spokenText))
+            })
+        }
+        val systemInstruction = PromptBuilder.buildExpressSystemInstruction(context, profile, memories)
+        return executeGenerateContent(systemInstruction, parts)
+    }
+
+    private suspend fun executeGenerateContent(
+        systemInstruction: String,
+        userParts: JsonArray
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val apiKey = keyStore.getApiKey().trim()
+        if (apiKey.isBlank()) {
+            return@withContext Result.failure(IllegalStateException("Clé API Gemini manquante."))
+        }
+
+        val modelId = keyStore.getModelConfig().fastModel.trim().removePrefix("models/")
+            .ifBlank { ch.monassistant.core.model.GeminiModelConfig.DEFAULT_FAST_MODEL }
+        val url = "https://generativelanguage.googleapis.com/v1beta/models/$modelId:generateContent"
+
+        val requestPayload = buildJsonObject {
+            put("systemInstruction", buildJsonObject {
+                put("parts", buildJsonArray {
+                    add(buildJsonObject {
+                        put("text", systemInstruction)
+                    })
+                })
+            })
+            put("contents", buildJsonArray {
+                add(buildJsonObject {
+                    put("role", "user")
+                    put("parts", userParts)
+                })
+            })
+            put("tools", buildJsonArray {
+                add(buildJsonObject {
+                    put("googleSearch", buildJsonObject {})
+                })
+            })
+            put("generationConfig", buildJsonObject {
+                put("temperature", 0.2)
+            })
+        }
+
+        val request = Request.Builder()
+            .url(url)
+            .post(requestPayload.toString().toRequestBody(JSON_MEDIA_TYPE))
+            .header("x-goog-api-key", apiKey)
+            .build()
+
+        try {
+            httpClient.newCall(request).execute().use { response ->
+                val body = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    val msg = when (response.code) {
+                        400, 401, 403 -> "Clé API Gemini invalide ou expirée."
+                        429 -> "Gemini est très sollicité, réessaie dans un instant."
+                        else -> "Erreur Gemini (${response.code})."
+                    }
+                    return@withContext Result.failure(IllegalStateException(msg))
+                }
+
+                val extracted = extractCandidateText(body)
+                if (extracted.isBlank()) {
+                    Result.failure(IllegalStateException("Je n'ai rien entendu de compréhensible, réessaie."))
+                } else {
+                    Result.success(cleanExpressOutput(extracted))
+                }
+            }
+        } catch (_: IOException) {
+            Result.failure(IOException("Pas de connexion internet pour le moment."))
+        } catch (_: Throwable) {
+            Result.failure(IllegalStateException("Impossible de préparer le texte pour le moment."))
+        }
+    }
+
+    companion object {
+        private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        private val json = Json { ignoreUnknownKeys = true }
+
+        fun extractCandidateText(rawJson: String): String {
+            val root = runCatching { json.parseToJsonElement(rawJson).jsonObject }.getOrNull()
+                ?: return ""
+            val candidates = root["candidates"] as? JsonArray ?: return ""
+            val firstCandidate = candidates.firstOrNull() as? JsonObject ?: return ""
+            val content = firstCandidate["content"] as? JsonObject ?: return ""
+            val parts = content["parts"] as? JsonArray ?: return ""
+
+            return parts.mapNotNull { el ->
+                val obj = el as? JsonObject ?: return@mapNotNull null
+                val isThought = (obj["thought"] as? JsonPrimitive)?.booleanOrNull == true
+                if (isThought) return@mapNotNull null
+                (obj["text"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+            }.joinToString("").trim()
+        }
+
+        fun cleanExpressOutput(raw: String): String {
+            var cleaned = raw.trim()
+            if (cleaned.length >= 2 &&
+                ((cleaned.startsWith("\"") && cleaned.endsWith("\"")) ||
+                    (cleaned.startsWith("«") && cleaned.endsWith("»")))
+            ) {
+                cleaned = cleaned.substring(1, cleaned.length - 1).trim()
+            }
+            return cleaned
+        }
+
+        private fun defaultOkHttpClient(): OkHttpClient {
+            return OkHttpClient.Builder()
+                .connectTimeout(15, TimeUnit.SECONDS)
+                .readTimeout(35, TimeUnit.SECONDS)
+                .writeTimeout(35, TimeUnit.SECONDS)
+                .build()
+        }
+    }
+}
