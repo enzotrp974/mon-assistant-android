@@ -67,6 +67,7 @@ data class MainUiState(
     val currentDraft: DraftMessage? = null,
     val karaokeState: KaraokeState = KaraokeState(),
     val insertionFeedback: String? = null,
+    val isFeedbackWarning: Boolean = false,
     val showHiddenSettings: Boolean = false,
     val showRecentDrafts: Boolean = false,
     val shouldFinishToTargetApp: Boolean = false
@@ -379,7 +380,8 @@ class MainViewModel(
                 it.copy(
                     assistantMode = AssistantScreenMode.CONVERSATION,
                     sessionState = VoiceSessionState.ERROR,
-                    sessionErrorMessage = "Aucune clé API Gemini configurée. Appuie longuement sur « Mon Assistant » pour l'ajouter."
+                    insertionFeedback = null,
+                    sessionErrorMessage = "Il me manque ma clé pour me connecter. Enzo peut l'ajouter : appui long sur « Mon Assistant »."
                 )
             }
             return
@@ -391,6 +393,7 @@ class MainViewModel(
                 it.copy(
                     assistantMode = AssistantScreenMode.CONVERSATION,
                     sessionState = VoiceSessionState.ERROR,
+                    insertionFeedback = null,
                     sessionErrorMessage = "Le moteur vocal n'est pas encore prêt."
                 )
             }
@@ -605,18 +608,25 @@ class MainViewModel(
                     _uiState.update {
                         it.copy(
                             insertionFeedback = "Texte collé !",
+                            isFeedbackWarning = false,
                             shouldFinishToTargetApp = true
                         )
                     }
                 }
                 InsertionResult.COPIED_ONLY -> {
                     _uiState.update {
-                        it.copy(insertionFeedback = "Copié dans le presse-papiers.")
+                        it.copy(
+                            insertionFeedback = "Copié dans le presse-papiers.",
+                            isFeedbackWarning = false
+                        )
                     }
                 }
                 InsertionResult.FAILED -> {
                     _uiState.update {
-                        it.copy(insertionFeedback = "Collage impossible ici, utilise Copier.")
+                        it.copy(
+                            insertionFeedback = "Collage impossible ici, utilise Copier.",
+                            isFeedbackWarning = true
+                        )
                     }
                 }
             }
@@ -627,8 +637,8 @@ class MainViewModel(
         _uiState.update { it.copy(shouldFinishToTargetApp = false) }
     }
 
-    fun showInsertionFeedback(message: String) {
-        _uiState.update { it.copy(insertionFeedback = message) }
+    fun showInsertionFeedback(message: String, isWarning: Boolean = false) {
+        _uiState.update { it.copy(insertionFeedback = message, isFeedbackWarning = isWarning) }
     }
 
     // --- Recent Drafts & Hidden Settings ---
@@ -638,6 +648,16 @@ class MainViewModel(
     }
 
     fun openRecentDraft(draft: DraftMessage) {
+        showDraftForReview(draft)
+    }
+
+    /** Aperçu de la relecture Karaoké : marche sans clé API et n'entre pas dans l'historique. */
+    fun loadDemoDraft() {
+        _uiState.update { it.copy(showHiddenSettings = false) }
+        showDraftForReview(DEMO_DRAFT)
+    }
+
+    private fun showDraftForReview(draft: DraftMessage) {
         stopVoiceSession()
         karaokeReader?.stop()
         _uiState.update {

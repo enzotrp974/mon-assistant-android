@@ -5,7 +5,9 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.RadialGradient
 import android.graphics.RectF
+import android.graphics.Shader
 import android.graphics.drawable.Drawable
 import android.os.SystemClock
 import android.view.MotionEvent
@@ -42,31 +44,42 @@ class FloatingBubbleView(
     private var holdProgress: Float = 0f
 
     private val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(46, 27, 31, 29)
+        val center = viewSizePx / 2f
+        val radius = center
+        val edge = (orbDiameterPx / 2f - 2f * density) / radius
+        shader = RadialGradient(
+            center,
+            center + SHADOW_OFFSET_DP * density,
+            radius,
+            intArrayOf(Color.argb(90, 11, 59, 48), Color.argb(90, 11, 59, 48), Color.TRANSPARENT),
+            floatArrayOf(0f, edge, 1f),
+            Shader.TileMode.CLAMP
+        )
     }
 
     private val orbFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = Color.parseColor("#165B4C")
+        color = ContextCompat.getColor(context, R.color.emerald)
     }
 
     private val orbBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeWidth = 2f * density
-        color = Color.parseColor("#F7F4EE")
+        color = ContextCompat.getColor(context, R.color.paper)
     }
 
     private val ringTrackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = 4f * density
-        color = Color.argb(85, 253, 230, 138)
+        strokeWidth = 5f * density
+        // Piste foncée : l'anneau jaune reste visible même sur un clavier clair.
+        color = ContextCompat.getColor(context, R.color.emerald_ink)
     }
 
     private val ringProgressPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = 4.5f * density
+        strokeWidth = 3.5f * density
         strokeCap = Paint.Cap.ROUND
-        color = Color.parseColor("#FDE68A")
+        color = ContextCompat.getColor(context, R.color.marker)
     }
 
     private val ringBounds = RectF()
@@ -108,7 +121,7 @@ class FloatingBubbleView(
         val orbRadius = orbDiameterPx / 2f
 
         // Subtle soft shadow under orb
-        canvas.drawCircle(cx, cy + 2f * density, orbRadius + 1.5f * density, shadowPaint)
+        canvas.drawCircle(cx, cy + SHADOW_OFFSET_DP * density, width / 2f, shadowPaint)
 
         // Emerald circle + warm cream border
         canvas.drawCircle(cx, cy, orbRadius, orbFillPaint)
@@ -216,5 +229,6 @@ class FloatingBubbleView(
     companion object {
         const val REST_ALPHA = 0.84f
         const val ACTIVE_ALPHA = 0.98f
+        private const val SHADOW_OFFSET_DP = 1.5f
     }
 }

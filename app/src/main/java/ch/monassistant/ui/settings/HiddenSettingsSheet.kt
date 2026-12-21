@@ -15,13 +15,13 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.MenuBook
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Delete
@@ -31,20 +31,16 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
-import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
@@ -74,6 +70,11 @@ import ch.monassistant.core.model.PermissionSnapshot
 import ch.monassistant.core.model.UserProfile
 import ch.monassistant.ui.MainUiState
 import ch.monassistant.ui.PermissionChecker
+import ch.monassistant.ui.theme.AdaptiveButtonRow
+import ch.monassistant.ui.theme.AssistantButton
+import ch.monassistant.ui.theme.AssistantButtonRole
+import ch.monassistant.ui.theme.FeedbackBanner
+import ch.monassistant.ui.theme.GrantedBadge
 import ch.monassistant.ui.theme.MonAssistantColors
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
@@ -92,7 +93,8 @@ fun HiddenSettingsSheet(
     onDeleteMemory: (String) -> Unit,
     onRefreshPermissions: (PermissionSnapshot) -> Unit,
     onResetDadOnboarding: () -> Unit,
-    onReopenEnzoSetup: () -> Unit
+    onReopenEnzoSetup: () -> Unit,
+    onPreviewKaraoke: () -> Unit
 ) {
     val context = LocalContext.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -147,6 +149,7 @@ fun HiddenSettingsSheet(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Row(
+                    modifier = Modifier.weight(1f),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -160,25 +163,20 @@ fun HiddenSettingsSheet(
                         style = MaterialTheme.typography.headlineMedium
                     )
                 }
-                IconButton(onClick = onDismiss) {
+                IconButton(onClick = onDismiss, modifier = Modifier.size(48.dp)) {
                     Icon(Icons.Rounded.Close, contentDescription = "Fermer")
                 }
             }
 
-            if (savedBanner != null) {
-                Surface(
-                    color = MonAssistantColors.SuccessSoft,
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text(
-                        text = savedBanner.orEmpty(),
-                        color = MonAssistantColors.SuccessGreen,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(12.dp)
-                    )
-                }
-            }
+            AssistantButton(
+                text = "Aperçu relecture Karaoké (démo)",
+                onClick = onPreviewKaraoke,
+                role = AssistantButtonRole.SOFT,
+                icon = Icons.AutoMirrored.Rounded.MenuBook,
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            savedBanner?.let { FeedbackBanner(message = it, isWarning = false) }
 
             // Section 1: API Key
             SettingsSectionCard(title = "Clé API Gemini") {
@@ -207,11 +205,9 @@ fun HiddenSettingsSheet(
                     modifier = Modifier.fillMaxWidth()
                 )
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    OutlinedButton(
+                AdaptiveButtonRow {
+                    AssistantButton(
+                        text = "Coller",
                         onClick = {
                             val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                             val clip = clipboard?.primaryClip
@@ -224,14 +220,12 @@ fun HiddenSettingsSheet(
                                 onApiKeyChange(pasted)
                             }
                         },
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Icon(Icons.Rounded.ContentPaste, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Coller")
-                    }
-
-                    OutlinedButton(
+                        role = AssistantButtonRole.OUTLINE,
+                        icon = Icons.Rounded.ContentPaste,
+                        minHeight = 52.dp
+                    )
+                    AssistantButton(
+                        text = "QR code",
                         onClick = {
                             val options = ScanOptions().apply {
                                 setDesiredBarcodeFormats(ScanOptions.QR_CODE)
@@ -240,37 +234,25 @@ fun HiddenSettingsSheet(
                             }
                             qrLauncher.launch(options)
                         },
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Icon(Icons.Rounded.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("QR Code")
-                    }
+                        role = AssistantButtonRole.OUTLINE,
+                        icon = Icons.Rounded.QrCodeScanner,
+                        minHeight = 52.dp
+                    )
                 }
 
-                Button(
+                AssistantButton(
+                    text = "Tester et enregistrer la clé",
                     onClick = onValidateKey,
-                    enabled = !state.isValidatingKey,
-                    colors = ButtonDefaults.buttonColors(containerColor = MonAssistantColors.DeepEmerald),
+                    loading = state.isValidatingKey,
                     modifier = Modifier.fillMaxWidth()
-                ) {
-                    if (state.isValidatingKey) {
-                        CircularProgressIndicator(
-                            color = Color.White,
-                            strokeWidth = 2.dp,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(Modifier.width(8.dp))
-                    }
-                    Text("Tester et enregistrer la clé")
-                }
+                )
 
                 state.keyValidationResult?.let { result ->
                     Text(
                         text = result.message,
-                        color = if (result.isValid) MonAssistantColors.SuccessGreen else MonAssistantColors.ErrorRed,
+                        color = if (result.isValid) MonAssistantColors.SuccessInk else MonAssistantColors.ErrorInk,
                         fontWeight = FontWeight.SemiBold,
-                        fontSize = 14.sp
+                        fontSize = 16.sp
                     )
                 }
             }
@@ -295,17 +277,17 @@ fun HiddenSettingsSheet(
                 Text(
                     text = "Voix de l'assistant",
                     fontWeight = FontWeight.SemiBold,
-                    fontSize = 15.sp
+                    fontSize = 16.sp
                 )
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     GeminiModelConfig.SUPPORTED_VOICES.forEach { voice ->
-                        FilterChip(
+                        ChoiceChip(
+                            label = voice,
                             selected = voiceName == voice,
-                            onClick = { voiceName = voice },
-                            label = { Text(voice) }
+                            onClick = { voiceName = voice }
                         )
                     }
                 }
@@ -313,7 +295,7 @@ fun HiddenSettingsSheet(
                 Text(
                     text = "Vitesse lecture Karaoké : ${String.format(java.util.Locale.US, "%.2fx", speechRate)}",
                     fontWeight = FontWeight.SemiBold,
-                    fontSize = 14.sp
+                    fontSize = 16.sp
                 )
                 Slider(
                     value = speechRate,
@@ -321,7 +303,8 @@ fun HiddenSettingsSheet(
                     valueRange = 0.75f..1.15f
                 )
 
-                Button(
+                AssistantButton(
+                    text = "Enregistrer modèles & voix",
                     onClick = {
                         onSaveModelConfig(
                             GeminiModelConfig(
@@ -333,11 +316,8 @@ fun HiddenSettingsSheet(
                         )
                         savedBanner = "Modèles et voix enregistrés."
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = MonAssistantColors.DeepEmerald),
                     modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text("Enregistrer modèles & voix")
-                }
+                )
             }
 
             // Section 3: Dad Profile
@@ -377,7 +357,8 @@ fun HiddenSettingsSheet(
                     modifier = Modifier.fillMaxWidth()
                 )
 
-                Button(
+                AssistantButton(
+                    text = "Enregistrer le profil",
                     onClick = {
                         onSaveProfile(
                             state.profile.copy(
@@ -390,36 +371,29 @@ fun HiddenSettingsSheet(
                         )
                         savedBanner = "Profil enregistré."
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = MonAssistantColors.DeepEmerald),
                     modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text("Enregistrer le profil")
-                }
+                )
             }
 
             // Section 4: Local Memory
             SettingsSectionCard(title = "Mémoire locale (${state.memories.size})") {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End
-                ) {
-                    OutlinedButton(
-                        onClick = {
-                            editingMemory = null
-                            showMemoryDialog = true
-                        }
-                    ) {
-                        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Ajouter")
-                    }
-                }
+                AssistantButton(
+                    text = "Ajouter un souvenir",
+                    onClick = {
+                        editingMemory = null
+                        showMemoryDialog = true
+                    },
+                    role = AssistantButtonRole.OUTLINE,
+                    icon = Icons.Rounded.Add,
+                    minHeight = 52.dp,
+                    modifier = Modifier.fillMaxWidth()
+                )
 
                 if (state.memories.isEmpty()) {
                     Text(
                         text = "Aucun souvenir enregistré (chantiers, immeubles, adresses, contacts).",
                         color = MonAssistantColors.InkMuted,
-                        fontSize = 14.sp
+                        fontSize = 16.sp
                     )
                 } else {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -440,12 +414,12 @@ fun HiddenSettingsSheet(
                                         Text(
                                             text = "${entry.category.labelFr} · ${entry.label}",
                                             fontWeight = FontWeight.Bold,
-                                            fontSize = 14.sp,
+                                            fontSize = 16.sp,
                                             color = MonAssistantColors.DeepEmerald
                                         )
                                         Text(
                                             text = entry.value,
-                                            fontSize = 15.sp,
+                                            fontSize = 16.sp,
                                             color = MonAssistantColors.InkDark
                                         )
                                     }
@@ -488,30 +462,32 @@ fun HiddenSettingsSheet(
                     runCatching { context.startActivity(PermissionChecker.batteryOptimizationIntent(context)) }
                 }
 
-                OutlinedButton(
+                AssistantButton(
+                    text = "Revérifier les permissions",
                     onClick = { onRefreshPermissions(PermissionChecker.checkAll(context)) },
+                    role = AssistantButtonRole.OUTLINE,
+                    icon = Icons.Rounded.Refresh,
+                    minHeight = 52.dp,
                     modifier = Modifier.fillMaxWidth()
-                ) {
-                    Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text("Revérifier les permissions")
-                }
+                )
             }
 
             // Section 6: Testing & Reset
             SettingsSectionCard(title = "Zone test") {
-                OutlinedButton(
+                AssistantButton(
+                    text = "Rejouer l'accueil surprise de Papa",
                     onClick = onResetDadOnboarding,
+                    role = AssistantButtonRole.OUTLINE,
+                    minHeight = 52.dp,
                     modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text("Rejouer l'accueil surprise de Papa")
-                }
-                OutlinedButton(
+                )
+                AssistantButton(
+                    text = "Rouvrir l'assistant de mise en route Enzo",
                     onClick = onReopenEnzoSetup,
+                    role = AssistantButtonRole.OUTLINE,
+                    minHeight = 52.dp,
                     modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text("Rouvrir l'assistant de mise en route Enzo")
-                }
+                )
             }
 
             Spacer(modifier = Modifier.height(12.dp))
@@ -562,28 +538,55 @@ private fun PermissionRow(
     onOpenSettings: (() -> Unit)? = null
 ) {
     Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Icon(
-                imageVector = if (granted) Icons.Rounded.CheckCircle else Icons.Rounded.Warning,
-                contentDescription = null,
-                tint = if (granted) MonAssistantColors.SuccessGreen else MonAssistantColors.Terracotta,
-                modifier = Modifier.size(20.dp)
+        Text(
+            text = label,
+            fontSize = 16.sp,
+            lineHeight = 22.sp,
+            color = MonAssistantColors.InkDark,
+            modifier = Modifier.weight(1f)
+        )
+        when {
+            granted -> GrantedBadge()
+            onOpenSettings != null -> AssistantButton(
+                text = "Ouvrir",
+                onClick = onOpenSettings,
+                role = AssistantButtonRole.SOFT,
+                minHeight = 48.dp,
+                textStyle = MaterialTheme.typography.labelLarge.copy(fontSize = 16.sp)
             )
-            Text(text = label, fontSize = 15.sp, color = MonAssistantColors.InkDark)
-        }
-        if (!granted && onOpenSettings != null) {
-            TextButton(onClick = onOpenSettings) {
-                Text("Ouvrir")
-            }
+            else -> Text(
+                text = "À activer",
+                fontSize = 16.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = MonAssistantColors.TerracottaInk
+            )
         }
     }
+}
+
+@Composable
+private fun ChoiceChip(label: String, selected: Boolean, onClick: () -> Unit) {
+    FilterChip(
+        selected = selected,
+        onClick = onClick,
+        label = { Text(label, fontSize = 16.sp) },
+        leadingIcon = if (selected) {
+            { Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(18.dp)) }
+        } else {
+            null
+        },
+        colors = FilterChipDefaults.filterChipColors(
+            selectedContainerColor = MonAssistantColors.DeepEmerald,
+            selectedLabelColor = Color.White,
+            selectedLeadingIconColor = Color.White
+        )
+    )
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -609,10 +612,10 @@ private fun MemoryEditorDialog(
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     MemoryCategory.entries.forEach { cat ->
-                        FilterChip(
+                        ChoiceChip(
+                            label = cat.labelFr,
                             selected = category == cat,
-                            onClick = { category = cat },
-                            label = { Text(cat.labelFr) }
+                            onClick = { category = cat }
                         )
                     }
                 }
@@ -633,7 +636,8 @@ private fun MemoryEditorDialog(
             }
         },
         confirmButton = {
-            Button(
+            AssistantButton(
+                text = "Enregistrer",
                 onClick = {
                     if (label.isNotBlank() && value.isNotBlank()) {
                         onSave(
@@ -647,10 +651,8 @@ private fun MemoryEditorDialog(
                         )
                     }
                 },
-                colors = ButtonDefaults.buttonColors(containerColor = MonAssistantColors.DeepEmerald)
-            ) {
-                Text("Enregistrer")
-            }
+                minHeight = 48.dp
+            )
         },
         dismissButton = {
             TextButton(onClick = onDismiss) {

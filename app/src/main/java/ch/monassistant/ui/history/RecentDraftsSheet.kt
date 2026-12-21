@@ -7,20 +7,18 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -28,7 +26,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -39,13 +36,15 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import ch.monassistant.core.model.DraftMessage
+import ch.monassistant.ui.theme.AdaptiveButtonRow
+import ch.monassistant.ui.theme.AssistantButton
+import ch.monassistant.ui.theme.AssistantButtonRole
 import ch.monassistant.ui.theme.MonAssistantColors
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -80,9 +79,10 @@ fun RecentDraftsSheet(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "Brouillons récents",
+                    text = "Tes derniers messages",
                     style = MaterialTheme.typography.headlineMedium,
-                    color = MonAssistantColors.InkDark
+                    color = MonAssistantColors.InkDark,
+                    modifier = Modifier.weight(1f)
                 )
                 IconButton(
                     onClick = onDismiss,
@@ -103,7 +103,7 @@ fun RecentDraftsSheet(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
-                        text = "Aucun brouillon enregistré pour le moment.",
+                        text = "Tes messages apparaîtront ici.",
                         fontSize = 18.sp,
                         color = MonAssistantColors.InkMuted,
                         modifier = Modifier.padding(20.dp)
@@ -160,9 +160,10 @@ private fun RecentDraftCard(
             ) {
                 Text(
                     text = formattedDate,
-                    fontSize = 14.sp,
+                    fontSize = 16.sp,
                     fontWeight = FontWeight.SemiBold,
-                    color = MonAssistantColors.InkMuted
+                    color = MonAssistantColors.InkMuted,
+                    modifier = Modifier.weight(1f)
                 )
                 Surface(
                     color = MonAssistantColors.EmeraldSoft,
@@ -170,7 +171,7 @@ private fun RecentDraftCard(
                 ) {
                     Text(
                         text = draft.language.displayName,
-                        fontSize = 13.sp,
+                        fontSize = 15.sp,
                         fontWeight = FontWeight.Bold,
                         color = MonAssistantColors.EmeraldInk,
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
@@ -184,7 +185,7 @@ private fun RecentDraftCard(
                     fontSize = 18.sp,
                     fontWeight = FontWeight.Bold,
                     color = MonAssistantColors.InkDark,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
             }
@@ -198,43 +199,20 @@ private fun RecentDraftCard(
                 overflow = TextOverflow.Ellipsis
             )
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Button(
+            AdaptiveButtonRow {
+                AssistantButton(
+                    text = "Relire",
                     onClick = onOpen,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = MonAssistantColors.DeepEmerald,
-                        contentColor = Color.White
-                    ),
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier
-                        .weight(1.2f)
-                        .heightIn(min = 52.dp)
-                ) {
-                    Text("Ouvrir / Relire", fontWeight = FontWeight.Bold, fontSize = 16.sp)
-                }
-
-                OutlinedButton(
+                    icon = Icons.AutoMirrored.Rounded.VolumeUp,
+                    minHeight = 54.dp
+                )
+                AssistantButton(
+                    text = if (justCopied) "Copié !" else "Copier",
                     onClick = onCopy,
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier
-                        .weight(0.8f)
-                        .heightIn(min = 52.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.ContentCopy,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = if (justCopied) "Copié !" else "Copier",
-                        fontWeight = FontWeight.SemiBold,
-                        fontSize = 15.sp
-                    )
-                }
+                    role = AssistantButtonRole.OUTLINE,
+                    icon = if (justCopied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                    minHeight = 54.dp
+                )
             }
         }
     }

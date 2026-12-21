@@ -205,6 +205,44 @@ class MainViewModelTest {
     }
 
     @Test
+    fun `demo opens karaoke review without api key and is never saved`() = runTest {
+        keyStore = FakeSecureKeyStore(initialKey = "")
+        memoryRepo.seedProfile(
+            UserProfile(enzoSetupCompleted = true, dadOnboardingCompleted = true)
+        )
+        val vm = createViewModel()
+        advanceUntilIdle()
+        assertFalse(vm.uiState.value.hasSavedApiKey)
+
+        vm.setShowHiddenSettings(true)
+        vm.loadDemoDraft()
+        advanceUntilIdle()
+
+        val state = vm.uiState.value
+        assertFalse(state.showHiddenSettings)
+        assertEquals(AssistantScreenMode.DRAFT_REVIEW, state.assistantMode)
+        assertTrue(state.currentDraft?.subject.orEmpty().contains("Henry-Moussard"))
+        assertEquals(state.currentDraft?.body, karaokeReader.speakCalls.single().text)
+        assertTrue(state.recentDrafts.isEmpty())
+    }
+
+    @Test
+    fun `demo stays silent when sound is off`() = runTest {
+        memoryRepo.seedProfile(
+            UserProfile(enzoSetupCompleted = true, dadOnboardingCompleted = true)
+        )
+        val vm = createViewModel()
+        advanceUntilIdle()
+        vm.setSoundEnabled(false)
+
+        vm.loadDemoDraft()
+        advanceUntilIdle()
+
+        assertEquals(AssistantScreenMode.DRAFT_REVIEW, vm.uiState.value.assistantMode)
+        assertEquals(0, karaokeReader.speakCalls.size)
+    }
+
+    @Test
     fun `insertCurrentDraft inserts subject and body and requests finish to target app`() = runTest {
         memoryRepo.seedProfile(
             UserProfile(enzoSetupCompleted = true, dadOnboardingCompleted = true)

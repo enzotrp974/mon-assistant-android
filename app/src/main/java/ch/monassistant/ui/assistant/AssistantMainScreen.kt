@@ -7,40 +7,33 @@ import android.content.Context
 import android.content.Intent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.VolumeOff
+import androidx.compose.material.icons.automirrored.rounded.Chat
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Email
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Pause
@@ -48,29 +41,29 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Stop
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -82,8 +75,16 @@ import ch.monassistant.core.model.VoiceSessionState
 import ch.monassistant.ui.AssistantScreenMode
 import ch.monassistant.ui.MainUiState
 import ch.monassistant.ui.PermissionChecker
+import ch.monassistant.ui.theme.AdaptiveButtonRow
+import ch.monassistant.ui.theme.AssistantButton
+import ch.monassistant.ui.theme.AssistantButtonRole
+import ch.monassistant.ui.theme.AssistantHeader
+import ch.monassistant.ui.theme.FeedbackBanner
+import ch.monassistant.ui.theme.HeaderControlSize
 import ch.monassistant.ui.theme.MonAssistantColors
 import ch.monassistant.ui.theme.MonAssistantTextStyles
+
+private const val HIDDEN_SETTINGS_PRESS_MS = 2000L
 
 @Composable
 fun AssistantMainScreen(
@@ -97,153 +98,66 @@ fun AssistantMainScreen(
     onInsertDraft: () -> Unit,
     onModifyDraftByVoice: () -> Unit,
     onOpenDraftReview: () -> Unit,
-    onShowFeedback: (String) -> Unit,
+    onShowFeedback: (message: String, isWarning: Boolean) -> Unit,
     onOpenRecentDrafts: () -> Unit,
     onOpenHiddenSettings: () -> Unit
 ) {
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
+    // Vrai quand le micro a été demandé depuis « Modifier à la voix » : on reprend ce geste-là.
+    var micAskedForModify by rememberSaveable { mutableStateOf(false) }
 
     val micPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
-        if (granted) {
-            onStartVoiceSession()
-        } else {
-            onShowFeedback("Active le micro pour parler à ton assistant.")
+        when {
+            !granted -> onShowFeedback("Active le micro pour parler à ton assistant.", true)
+            micAskedForModify -> onModifyDraftByVoice()
+            else -> onStartVoiceSession()
         }
     }
 
-    val startVoiceWithPermissionCheck = {
+    val withMicPermission = { forModify: Boolean ->
         if (PermissionChecker.hasMic(context)) {
-            onStartVoiceSession()
+            if (forModify) onModifyDraftByVoice() else onStartVoiceSession()
         } else {
+            micAskedForModify = forModify
             micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
         }
     }
 
-    Scaffold(
-        containerColor = MonAssistantColors.WarmPaper
-    ) { innerPadding ->
+    Scaffold(containerColor = MonAssistantColors.WarmPaper) { innerPadding ->
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .padding(horizontal = 18.dp, vertical = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+                .padding(horizontal = 18.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // Top bar: discreet 2s long-press on "Mon Assistant" opens Enzo HiddenSettingsSheet
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = 56.dp)
-                        .pointerInput(Unit) {
-                            awaitEachGesture {
-                                awaitFirstDown(requireUnconsumed = false)
-                                var cancelled = false
-                                val result = withTimeoutOrNull(2000L) {
-                                    val up = waitForUpOrCancellation()
-                                    if (up == null) cancelled = true
-                                    up
-                                }
-                                if (result == null && !cancelled) {
-                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    onOpenHiddenSettings()
-                                    waitForUpOrCancellation()
-                                }
-                            }
-                        },
-                    contentAlignment = Alignment.CenterStart
-                ) {
-                    Text(
-                        text = "Mon Assistant",
-                        fontSize = 24.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = MonAssistantColors.InkDark,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Surface(
-                        onClick = onOpenRecentDrafts,
-                        color = MonAssistantColors.CrispWhite,
-                        shape = CircleShape,
-                        border = BorderStroke(1.dp, MonAssistantColors.WarmBorder),
-                        modifier = Modifier.size(56.dp)
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = Icons.Rounded.History,
-                                contentDescription = "Brouillons récents",
-                                tint = MonAssistantColors.InkDark,
-                                modifier = Modifier.size(26.dp)
-                            )
+            // Appui long discret de 2 s sur le titre : Réglages Enzo.
+            AssistantHeader(
+                title = "Mon Assistant",
+                isSoundEnabled = state.isSoundEnabled,
+                onToggleSound = onToggleSound,
+                titleModifier = Modifier.pointerInput(Unit) {
+                    awaitEachGesture {
+                        awaitFirstDown(requireUnconsumed = false)
+                        var cancelled = false
+                        val result = withTimeoutOrNull(HIDDEN_SETTINGS_PRESS_MS) {
+                            val up = waitForUpOrCancellation()
+                            if (up == null) cancelled = true
+                            up
+                        }
+                        if (result == null && !cancelled) {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            onOpenHiddenSettings()
+                            waitForUpOrCancellation()
                         }
                     }
+                },
+                action = { HistoryButton(onClick = onOpenRecentDrafts) }
+            )
 
-                    Surface(
-                        onClick = onToggleSound,
-                        color = if (state.isSoundEnabled) {
-                            MonAssistantColors.EmeraldSoft
-                        } else {
-                            MonAssistantColors.TerracottaSoft
-                        },
-                        shape = RoundedCornerShape(50),
-                        border = BorderStroke(
-                            width = 1.dp,
-                            color = if (state.isSoundEnabled) {
-                                MonAssistantColors.DeepEmerald.copy(alpha = 0.3f)
-                            } else {
-                                MonAssistantColors.Terracotta.copy(alpha = 0.35f)
-                            }
-                        )
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .heightIn(min = 56.dp)
-                                .padding(horizontal = 16.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Icon(
-                                imageVector = if (state.isSoundEnabled) {
-                                    Icons.AutoMirrored.Rounded.VolumeUp
-                                } else {
-                                    Icons.AutoMirrored.Rounded.VolumeOff
-                                },
-                                contentDescription = null,
-                                tint = if (state.isSoundEnabled) {
-                                    MonAssistantColors.DeepEmerald
-                                } else {
-                                    MonAssistantColors.Terracotta
-                                }
-                            )
-                            Text(
-                                text = if (state.isSoundEnabled) "Son activé" else "Son coupé",
-                                fontSize = 16.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = if (state.isSoundEnabled) {
-                                    MonAssistantColors.EmeraldInk
-                                } else {
-                                    MonAssistantColors.Terracotta
-                                }
-                            )
-                        }
-                    }
-                }
-            }
-
-            // Ambient context chip (dismissible)
             if (!state.isContextDismissed && state.activeContext.hasTargetField) {
                 AmbientContextChip(
                     contextSnapshot = state.activeContext,
@@ -251,111 +165,33 @@ fun AssistantMainScreen(
                 )
             }
 
-            // Main content area
-            when (state.assistantMode) {
-                AssistantScreenMode.CONVERSATION -> {
-                    LiveConversationContent(
-                        state = state,
-                        onOrbClick = {
-                            if (state.sessionState == VoiceSessionState.IDLE ||
-                                state.sessionState == VoiceSessionState.ERROR
-                            ) {
-                                startVoiceWithPermissionCheck()
-                            } else {
-                                onTogglePauseSession()
-                            }
-                        },
-                        onStart = startVoiceWithPermissionCheck,
-                        onTogglePause = onTogglePauseSession,
-                        onStop = onStopVoiceSession,
-                        onOpenDraftReview = onOpenDraftReview,
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-
-                AssistantScreenMode.DRAFT_REVIEW -> {
-                    val draft = state.currentDraft
-                    if (draft != null) {
-                        DraftReviewContent(
-                            draft = draft,
-                            state = state,
-                            onCopySubject = { subject ->
-                                copyTextToClipboard(context, subject)
-                                onShowFeedback("Objet copié !")
-                            },
-                            onCopyBody = {
-                                val combined = buildCopyText(draft)
-                                copyTextToClipboard(context, combined)
-                                onShowFeedback("Message copié !")
-                            },
-                            onShare = {
-                                shareDraftIntent(context, draft)
-                            },
-                            onToggleKaraoke = onToggleKaraokePlayback,
-                            onInsertDraft = onInsertDraft,
-                            onModifyByVoice = {
-                                if (PermissionChecker.hasMic(context)) {
-                                    onModifyDraftByVoice()
-                                } else {
-                                    micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                                }
-                            },
-                            modifier = Modifier.weight(1f)
-                        )
-                    } else {
-                        LiveConversationContent(
-                            state = state,
-                            onOrbClick = startVoiceWithPermissionCheck,
-                            onStart = startVoiceWithPermissionCheck,
-                            onTogglePause = onTogglePauseSession,
-                            onStop = onStopVoiceSession,
-                            onOpenDraftReview = onOpenDraftReview,
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun AmbientContextChip(
-    contextSnapshot: ScreenContextSnapshot,
-    onDismiss: () -> Unit
-) {
-    val label = friendlyAppLabel(contextSnapshot)
-    val suffix = if (contextSnapshot.existingDraft.isNotBlank()) " · Brouillon repris" else ""
-    Surface(
-        color = MonAssistantColors.EmeraldSoft,
-        shape = RoundedCornerShape(16.dp),
-        border = BorderStroke(1.dp, MonAssistantColors.DeepEmerald.copy(alpha = 0.25f)),
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 16.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Text(
-                text = "Contexte : $label$suffix",
-                fontSize = 16.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = MonAssistantColors.EmeraldInk,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f)
-            )
-            IconButton(
-                onClick = onDismiss,
-                modifier = Modifier.size(48.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Close,
-                    contentDescription = "Ignorer le contexte",
-                    tint = MonAssistantColors.EmeraldInk
+            val draft = state.currentDraft
+            if (state.assistantMode == AssistantScreenMode.DRAFT_REVIEW && draft != null) {
+                DraftReviewContent(
+                    draft = draft,
+                    state = state,
+                    onCopySubject = { subject ->
+                        copyTextToClipboard(context, subject)
+                        onShowFeedback("Objet copié !", false)
+                    },
+                    onCopyBody = {
+                        copyTextToClipboard(context, buildCopyText(draft))
+                        onShowFeedback("Message copié !", false)
+                    },
+                    onShare = { shareDraftIntent(context, draft) },
+                    onToggleKaraoke = onToggleKaraokePlayback,
+                    onInsertDraft = onInsertDraft,
+                    onModifyByVoice = { withMicPermission(true) },
+                    modifier = Modifier.weight(1f)
+                )
+            } else {
+                ConversationContent(
+                    state = state,
+                    onStart = { withMicPermission(false) },
+                    onTogglePause = onTogglePauseSession,
+                    onStop = onStopVoiceSession,
+                    onOpenDraftReview = onOpenDraftReview,
+                    modifier = Modifier.weight(1f)
                 )
             }
         }
@@ -363,229 +199,222 @@ private fun AmbientContextChip(
 }
 
 @Composable
-private fun LiveConversationContent(
+private fun HistoryButton(onClick: () -> Unit) {
+    Surface(
+        onClick = onClick,
+        color = MonAssistantColors.CrispWhite,
+        contentColor = MonAssistantColors.EmeraldInk,
+        shape = CircleShape,
+        border = BorderStroke(1.5.dp, MonAssistantColors.WarmBorder),
+        modifier = Modifier.size(HeaderControlSize)
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Icon(
+                imageVector = Icons.Rounded.History,
+                contentDescription = "Historique de tes messages",
+                modifier = Modifier.size(26.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun AmbientContextChip(contextSnapshot: ScreenContextSnapshot, onDismiss: () -> Unit) {
+    val suffix = if (contextSnapshot.existingDraft.isNotBlank()) " · je continue ton texte" else ""
+    Surface(
+        color = MonAssistantColors.EmeraldSoft,
+        contentColor = MonAssistantColors.EmeraldInk,
+        shape = RoundedCornerShape(18.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier.padding(start = 16.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "Pour ${friendlyAppLabel(contextSnapshot)}$suffix",
+                fontSize = 17.sp,
+                lineHeight = 23.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            IconButton(onClick = onDismiss, modifier = Modifier.size(48.dp)) {
+                Icon(imageVector = Icons.Rounded.Close, contentDescription = "Ignorer le contexte")
+            }
+        }
+    }
+}
+
+// --- Accueil et conversation ---
+
+@Composable
+private fun ConversationContent(
     state: MainUiState,
-    onOrbClick: () -> Unit,
     onStart: () -> Unit,
     onTogglePause: () -> Unit,
     onStop: () -> Unit,
     onOpenDraftReview: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    Column(
-        modifier = modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.SpaceBetween
-    ) {
-        Column(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState()),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(18.dp)
-        ) {
-            Spacer(modifier = Modifier.height(6.dp))
+    val isStopped = state.sessionState == VoiceSessionState.IDLE ||
+        state.sessionState == VoiceSessionState.ERROR
+    val hasMessages = state.lastAssistantMessage.isNotBlank() || state.lastUserTranscript.isNotBlank()
+    val isWelcome = state.sessionState == VoiceSessionState.IDLE && !hasMessages &&
+        state.sessionErrorMessage == null
 
-            PulsingVoiceOrb(
-                sessionState = state.sessionState,
-                audioLevel = state.audioLevel,
-                onClick = onOrbClick
-            )
+    Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        BoxWithConstraints(modifier = Modifier.weight(1f)) {
+            val viewportHeight = maxHeight
+            // L'orbe s'adapte à la place réelle, puis laisse la vedette au texte de la conversation.
+            val targetOrb = if (hasMessages) 96.dp else (viewportHeight * 0.25f).coerceIn(96.dp, 156.dp)
+            val orbSize by animateDpAsState(targetOrb, label = "orbSize")
 
-            Text(
-                text = statusHeadline(state),
-                style = MonAssistantTextStyles.StatusHero,
-                textAlign = TextAlign.Center,
-                modifier = Modifier.padding(horizontal = 8.dp)
-            )
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .heightIn(min = viewportHeight),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = if (isWelcome) {
+                    Arrangement.SpaceEvenly
+                } else {
+                    Arrangement.spacedBy(18.dp, Alignment.CenterVertically)
+                }
+            ) {
+                VoiceOrb(
+                    sessionState = state.sessionState,
+                    audioLevel = state.audioLevel,
+                    coreSize = orbSize,
+                    onClick = if (isStopped) onStart else onTogglePause
+                )
 
-            if (state.webVerificationQuery != null) {
-                Surface(
-                    color = MonAssistantColors.KaraokeHighlightBg,
-                    shape = RoundedCornerShape(14.dp)
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.padding(horizontal = 6.dp)
                 ) {
                     Text(
-                        text = "Vérification : ${state.webVerificationQuery}",
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.SemiBold,
+                        text = statusHeadline(state),
+                        style = MonAssistantTextStyles.StatusHero,
                         color = MonAssistantColors.InkDark,
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
                     )
-                }
-            }
-
-            if (state.lastAssistantMessage.isNotBlank()) {
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = MonAssistantColors.CrispWhite),
-                    shape = RoundedCornerShape(24.dp),
-                    border = BorderStroke(1.dp, MonAssistantColors.WarmBorder),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(
-                        modifier = Modifier.padding(20.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
+                    if (isWelcome) {
                         Text(
-                            text = state.lastAssistantMessage,
-                            style = MonAssistantTextStyles.AssistantSpeech
+                            text = if (state.isSoundEnabled) {
+                                "Parle en français ou en portugais — je corrige et je relis avec toi"
+                            } else {
+                                "Parle en français ou en portugais — je corrige et je réponds par écrit, sans bruit"
+                            },
+                            style = MonAssistantTextStyles.Hint,
+                            color = MonAssistantColors.InkMuted,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.widthIn(max = 380.dp)
                         )
-                        if (state.lastUserTranscript.isNotBlank()) {
-                            Text(
-                                text = "Tu as dit : « ${state.lastUserTranscript} »",
-                                fontSize = 16.sp,
-                                lineHeight = 22.sp,
-                                color = MonAssistantColors.InkMuted
-                            )
-                        }
                     }
                 }
-            } else if (state.lastUserTranscript.isNotBlank()) {
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = MonAssistantColors.CrispWhite),
-                    shape = RoundedCornerShape(20.dp),
-                    border = BorderStroke(1.dp, MonAssistantColors.WarmBorder),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text(
-                        text = "Tu as dit : « ${state.lastUserTranscript} »",
-                        fontSize = 18.sp,
-                        lineHeight = 26.sp,
-                        color = MonAssistantColors.InkDark,
-                        modifier = Modifier.padding(18.dp)
+
+                if (isWelcome) {
+                    ExamplesCard(
+                        showBubbleTip = state.permissions.hasOverlay && state.permissions.hasAccessibility,
+                        modifier = Modifier.padding(vertical = 12.dp)
                     )
                 }
-            }
 
-            if (state.sessionErrorMessage != null) {
-                Surface(
-                    color = MonAssistantColors.TerracottaSoft,
-                    shape = RoundedCornerShape(18.dp),
-                    border = BorderStroke(1.dp, MonAssistantColors.Terracotta.copy(alpha = 0.4f)),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text(
-                        text = state.sessionErrorMessage,
-                        fontSize = 17.sp,
-                        lineHeight = 24.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = MonAssistantColors.InkDark,
-                        modifier = Modifier.padding(16.dp)
-                    )
+                state.webVerificationQuery?.let { query ->
+                    NoticeText(text = "Je cherche : $query")
                 }
-            }
 
-            if (state.fallbackNotice != null) {
-                Surface(
-                    color = MonAssistantColors.WarmSurfaceVariant,
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text(
-                        text = "Connexion adaptée pour rester fluide.",
-                        fontSize = 15.sp,
-                        color = MonAssistantColors.InkMuted,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
-                    )
+                if (hasMessages) {
+                    SpeechCard(state)
                 }
-            }
 
-            if (state.currentDraft != null) {
-                OutlinedButton(
-                    onClick = onOpenDraftReview,
-                    shape = RoundedCornerShape(16.dp),
-                    modifier = Modifier.heightIn(min = 54.dp)
-                ) {
-                    Text(
-                        text = "Revoir le brouillon en cours",
-                        fontSize = 17.sp,
-                        fontWeight = FontWeight.SemiBold
+                state.sessionErrorMessage?.let { message ->
+                    FeedbackBanner(message = message, isWarning = true)
+                }
+
+                if (state.fallbackNotice != null) {
+                    NoticeText(text = "Connexion adaptée pour rester fluide.")
+                }
+
+                if (state.currentDraft != null) {
+                    AssistantButton(
+                        text = "Revoir mon message",
+                        onClick = onOpenDraftReview,
+                        role = AssistantButtonRole.OUTLINE
                     )
                 }
             }
         }
 
-        // Bottom controls
-        Spacer(modifier = Modifier.height(10.dp))
-        val isActive = state.sessionState in setOf(
-            VoiceSessionState.CONNECTING,
-            VoiceSessionState.LISTENING,
-            VoiceSessionState.THINKING,
-            VoiceSessionState.SPEAKING,
-            VoiceSessionState.PAUSED
-        )
+        // Dans cette vue, seul un problème (micro refusé) mérite d'être affiché.
+        if (state.insertionFeedback != null && state.isFeedbackWarning) {
+            FeedbackBanner(message = state.insertionFeedback, isWarning = true)
+        }
 
-        if (!isActive) {
-            Button(
+        if (isStopped) {
+            val isError = state.sessionState == VoiceSessionState.ERROR
+            AssistantButton(
+                text = if (isError) "Réessayer" else "Parler",
                 onClick = onStart,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = MonAssistantColors.DeepEmerald,
-                    contentColor = Color.White
-                ),
-                shape = RoundedCornerShape(22.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(68.dp)
-            ) {
-                Icon(
-                    imageVector = if (state.sessionState == VoiceSessionState.ERROR) {
-                        Icons.Rounded.Refresh
-                    } else {
-                        Icons.Rounded.Mic
-                    },
-                    contentDescription = null,
-                    modifier = Modifier.size(28.dp)
-                )
-                Spacer(modifier = Modifier.width(12.dp))
-                Text(
-                    text = if (state.sessionState == VoiceSessionState.ERROR) "Réessayer" else "Parler",
-                    style = MonAssistantTextStyles.BigButtonLabel
-                )
-            }
+                icon = if (isError) Icons.Rounded.Refresh else Icons.Rounded.Mic,
+                minHeight = 72.dp,
+                textStyle = MonAssistantTextStyles.BigButtonLabel,
+                modifier = Modifier.fillMaxWidth()
+            )
         } else {
             val isPaused = state.sessionState == VoiceSessionState.PAUSED
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Button(
+            AdaptiveButtonRow {
+                AssistantButton(
+                    text = if (isPaused) "Reprendre" else "Pause",
                     onClick = onTogglePause,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = if (isPaused) {
-                            MonAssistantColors.DeepEmerald
-                        } else {
-                            MonAssistantColors.TerracottaSoft
-                        },
-                        contentColor = if (isPaused) Color.White else MonAssistantColors.Terracotta
-                    ),
-                    shape = RoundedCornerShape(20.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(64.dp)
-                ) {
-                    Icon(
-                        imageVector = if (isPaused) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
-                        contentDescription = null,
-                        modifier = Modifier.size(26.dp)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = if (isPaused) "Reprendre" else "Pause",
-                        style = MonAssistantTextStyles.BigButtonLabel
-                    )
-                }
-
-                OutlinedButton(
+                    role = if (isPaused) AssistantButtonRole.PRIMARY else AssistantButtonRole.STOP,
+                    icon = if (isPaused) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
+                    minHeight = 66.dp
+                )
+                AssistantButton(
+                    text = "Arrêter",
                     onClick = onStop,
-                    shape = RoundedCornerShape(20.dp),
-                    border = BorderStroke(1.5.dp, MonAssistantColors.WarmBorder),
-                    modifier = Modifier.height(64.dp)
+                    role = AssistantButtonRole.OUTLINE,
+                    icon = Icons.Rounded.Stop,
+                    minHeight = 66.dp
+                )
+            }
+        }
+    }
+}
+
+/** Des exemples à dire, pas des boutons : aucun relief ni flèche, pour ne pas inviter à toucher. */
+@Composable
+private fun ExamplesCard(showBubbleTip: Boolean, modifier: Modifier = Modifier) {
+    Surface(
+        color = MonAssistantColors.CrispWhite.copy(alpha = 0.7f),
+        contentColor = MonAssistantColors.InkDark,
+        shape = RoundedCornerShape(22.dp),
+        modifier = modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 18.dp, vertical = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            ExampleLine(Icons.Rounded.Email, "«\u00A0Réponds que je passe mardi matin\u00A0»")
+            ExampleLine(Icons.AutoMirrored.Rounded.Chat, "«\u00A0Écris à Paulo que j'arrive en retard\u00A0»")
+            if (showBubbleTip) {
+                HorizontalDivider(color = MonAssistantColors.WarmBorder)
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Stop,
-                        contentDescription = "Arrêter",
-                        tint = MonAssistantColors.InkDark,
-                        modifier = Modifier.size(26.dp)
+                    MiniBubble()
+                    Text(
+                        text = "Dans WhatsApp ou un e-mail, touche cette bulle près du clavier.",
+                        fontSize = 17.sp,
+                        lineHeight = 24.sp,
+                        color = MonAssistantColors.InkMuted,
+                        modifier = Modifier.weight(1f)
                     )
                 }
             }
@@ -594,79 +423,70 @@ private fun LiveConversationContent(
 }
 
 @Composable
-private fun PulsingVoiceOrb(
-    sessionState: VoiceSessionState,
-    audioLevel: Float,
-    onClick: () -> Unit
-) {
-    val infiniteTransition = rememberInfiniteTransition(label = "orbPulse")
-    val idleBreath by infiniteTransition.animateFloat(
-        initialValue = 1f,
-        targetValue = 1.07f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(1300, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "breath"
-    )
-    val levelScale by animateFloatAsState(
-        targetValue = 1f + (audioLevel.coerceIn(0f, 1f) * 0.28f),
-        animationSpec = tween(110),
-        label = "audioLevel"
-    )
-
-    val outerScale = when (sessionState) {
-        VoiceSessionState.LISTENING,
-        VoiceSessionState.SPEAKING -> levelScale * idleBreath
-        VoiceSessionState.CONNECTING,
-        VoiceSessionState.THINKING -> idleBreath * 1.06f
-        else -> 1f
-    }
-
-    val coreColor = when (sessionState) {
-        VoiceSessionState.PAUSED -> MonAssistantColors.Terracotta
-        VoiceSessionState.ERROR -> MonAssistantColors.ErrorRed
-        VoiceSessionState.THINKING -> MonAssistantColors.EmeraldPressed
-        else -> MonAssistantColors.DeepEmerald
-    }
-    val haloColor = when (sessionState) {
-        VoiceSessionState.PAUSED -> MonAssistantColors.TerracottaSoft
-        VoiceSessionState.ERROR -> MonAssistantColors.ErrorSoft
-        else -> MonAssistantColors.EmeraldSoft
-    }
-
-    Box(
-        contentAlignment = Alignment.Center,
-        modifier = Modifier.size(164.dp)
+private fun ExampleLine(icon: ImageVector, text: String) {
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(14.dp),
+        verticalAlignment = Alignment.CenterVertically
     ) {
-        Box(
-            modifier = Modifier
-                .size(144.dp)
-                .scale(outerScale)
-                .clip(CircleShape)
-                .background(haloColor)
-        )
-        Surface(
-            onClick = onClick,
-            color = coreColor,
-            shape = CircleShape,
-            shadowElevation = 6.dp,
-            modifier = Modifier.size(108.dp)
+        Box(modifier = Modifier.size(40.dp), contentAlignment = Alignment.Center) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = MonAssistantColors.DeepEmerald,
+                modifier = Modifier.size(26.dp)
+            )
+        }
+        Text(text = text, fontSize = 18.sp, lineHeight = 25.sp, modifier = Modifier.weight(1f))
+    }
+}
+
+@Composable
+private fun SpeechCard(state: MainUiState) {
+    Surface(
+        color = MonAssistantColors.CrispWhite,
+        contentColor = MonAssistantColors.InkDark,
+        shape = RoundedCornerShape(24.dp),
+        border = BorderStroke(1.dp, MonAssistantColors.WarmBorder),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Box(contentAlignment = Alignment.Center) {
-                Icon(
-                    imageVector = when (sessionState) {
-                        VoiceSessionState.PAUSED -> Icons.Rounded.Pause
-                        else -> Icons.Rounded.Mic
-                    },
-                    contentDescription = "Microphone",
-                    tint = Color.White,
-                    modifier = Modifier.size(46.dp)
+            if (state.lastAssistantMessage.isNotBlank()) {
+                Text(
+                    text = state.lastAssistantMessage,
+                    style = if (state.isSoundEnabled) {
+                        MonAssistantTextStyles.AssistantSpeech
+                    } else {
+                        MonAssistantTextStyles.AssistantSpeechMuted
+                    }
+                )
+            }
+            if (state.lastUserTranscript.isNotBlank()) {
+                Text(
+                    text = "Tu as dit\u00A0: «\u00A0${state.lastUserTranscript}\u00A0»",
+                    fontSize = 18.sp,
+                    lineHeight = 26.sp,
+                    color = MonAssistantColors.InkMuted
                 )
             }
         }
     }
 }
+
+@Composable
+private fun NoticeText(text: String) {
+    Text(
+        text = text,
+        fontSize = 17.sp,
+        lineHeight = 24.sp,
+        color = MonAssistantColors.InkMuted,
+        textAlign = TextAlign.Center
+    )
+}
+
+// --- Relecture Karaoké ---
 
 @Composable
 private fun DraftReviewContent(
@@ -680,247 +500,109 @@ private fun DraftReviewContent(
     onModifyByVoice: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val isSpeakingThisDraft = state.karaokeState.isSpeaking && state.karaokeState.text == draft.body
+    val isReading = state.karaokeState.isSpeaking && state.karaokeState.text == draft.body
+    val canInsert = !state.isContextDismissed && state.activeContext.hasTargetField
 
-    Column(
-        modifier = modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.SpaceBetween
-    ) {
-        Column(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            if (!draft.subject.isNullOrBlank()) {
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = MonAssistantColors.CrispWhite),
-                    shape = RoundedCornerShape(18.dp),
-                    border = BorderStroke(1.dp, MonAssistantColors.WarmBorder),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 12.dp),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Objet",
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = MonAssistantColors.InkMuted
-                            )
-                            Text(
-                                text = draft.subject,
-                                fontSize = 20.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = MonAssistantColors.InkDark
-                            )
-                        }
-                        OutlinedButton(
-                            onClick = { onCopySubject(draft.subject) },
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier.heightIn(min = 48.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.ContentCopy,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Copier")
-                        }
-                    }
-                }
-            }
+    val modifyButton: @Composable () -> Unit = {
+        AssistantButton(
+            text = "Modifier à la voix",
+            onClick = onModifyByVoice,
+            role = AssistantButtonRole.OUTLINE,
+            icon = Icons.Rounded.Mic,
+            modifier = Modifier.fillMaxWidth()
+        )
+    }
+    val copyButton: @Composable (AssistantButtonRole) -> Unit = { role ->
+        val isMain = role == AssistantButtonRole.PRIMARY
+        AssistantButton(
+            text = "Copier",
+            onClick = onCopyBody,
+            role = role,
+            icon = Icons.Rounded.ContentCopy,
+            minHeight = if (isMain) 68.dp else 58.dp,
+            textStyle = if (isMain) {
+                MonAssistantTextStyles.BigButtonLabel
+            } else {
+                MonAssistantTextStyles.ButtonLabel
+            },
+            modifier = Modifier.fillMaxWidth()
+        )
+    }
+    val shareButton: @Composable () -> Unit = {
+        AssistantButton(
+            text = "Partager",
+            onClick = onShare,
+            role = AssistantButtonRole.SOFT,
+            icon = Icons.Rounded.Share,
+            modifier = Modifier.fillMaxWidth()
+        )
+    }
 
-            KaraokeTextCard(
-                text = draft.body,
-                language = draft.language,
-                karaokeState = state.karaokeState
-            )
-
-            FilledTonalButton(
-                onClick = onToggleKaraoke,
-                colors = ButtonDefaults.filledTonalButtonColors(
-                    containerColor = if (isSpeakingThisDraft) {
-                        MonAssistantColors.TerracottaSoft
-                    } else {
-                        MonAssistantColors.EmeraldSoft
-                    },
-                    contentColor = if (isSpeakingThisDraft) {
-                        MonAssistantColors.Terracotta
-                    } else {
-                        MonAssistantColors.EmeraldInk
-                    }
-                ),
-                shape = RoundedCornerShape(16.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 56.dp)
-            ) {
-                Icon(
-                    imageVector = if (isSpeakingThisDraft) {
-                        Icons.Rounded.Stop
-                    } else {
-                        Icons.AutoMirrored.Rounded.VolumeUp
-                    },
-                    contentDescription = null
-                )
-                Spacer(modifier = Modifier.width(10.dp))
-                Text(
-                    text = if (isSpeakingThisDraft) "Arrêter" else "Lire à voix haute",
-                    fontSize = 19.sp,
-                    fontWeight = FontWeight.Bold
-                )
-            }
-
-            if (state.insertionFeedback != null) {
-                Surface(
-                    color = MonAssistantColors.SuccessSoft,
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text(
-                        text = state.insertionFeedback,
-                        color = MonAssistantColors.SuccessGreen,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.Bold,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier.padding(12.dp)
-                    )
-                }
-            }
-        }
-
-        Spacer(modifier = Modifier.height(10.dp))
+    BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
+        // Sur un petit écran ou en grosse police, seules l'écoute et l'action principale restent
+        // fixes ; le reste suit le texte, qui garde ainsi assez de place.
+        val isTight = maxHeight / LocalDensity.current.fontScale < 560.dp
 
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            if (!state.isContextDismissed && state.activeContext.hasTargetField) {
-                Button(
+            // Un nouveau message repart du haut de la feuille.
+            key(draft.id) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    KaraokeTextCard(
+                        text = draft.body,
+                        karaokeState = state.karaokeState,
+                        language = draft.language,
+                        subject = draft.subject,
+                        onCopySubject = onCopySubject,
+                        // Laisse la place à l'ombre de la feuille.
+                        modifier = Modifier.padding(horizontal = 2.dp, vertical = 2.dp)
+                    )
+                    if (isTight) {
+                        modifyButton()
+                        if (canInsert) copyButton(AssistantButtonRole.OUTLINE) else shareButton()
+                    }
+                }
+            }
+
+            state.insertionFeedback?.let { message ->
+                FeedbackBanner(message = message, isWarning = state.isFeedbackWarning)
+            }
+
+            AssistantButton(
+                text = if (isReading) "Arrêter" else "Lire à voix haute",
+                onClick = onToggleKaraoke,
+                role = if (isReading) AssistantButtonRole.STOP else AssistantButtonRole.SOFT,
+                icon = if (isReading) Icons.Rounded.Stop else Icons.AutoMirrored.Rounded.VolumeUp,
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            if (canInsert) {
+                AssistantButton(
+                    text = "C'est bon · Coller",
                     onClick = onInsertDraft,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = MonAssistantColors.DeepEmerald,
-                        contentColor = Color.White
-                    ),
-                    shape = RoundedCornerShape(20.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(64.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Check,
-                        contentDescription = null,
-                        modifier = Modifier.size(26.dp)
-                    )
-                    Spacer(modifier = Modifier.width(10.dp))
-                    Text(
-                        text = "C'est bon · Coller",
-                        style = MonAssistantTextStyles.BigButtonLabel
-                    )
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    OutlinedButton(
-                        onClick = onModifyByVoice,
-                        shape = RoundedCornerShape(16.dp),
-                        modifier = Modifier
-                            .weight(1.25f)
-                            .height(58.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Mic,
-                            contentDescription = null,
-                            modifier = Modifier.size(22.dp)
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Modifier à la voix", fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                    }
-
-                    OutlinedButton(
-                        onClick = onCopyBody,
-                        shape = RoundedCornerShape(16.dp),
-                        modifier = Modifier
-                            .weight(0.75f)
-                            .height(58.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.ContentCopy,
-                            contentDescription = null,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Copier", fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                    icon = Icons.Rounded.Check,
+                    minHeight = 68.dp,
+                    textStyle = MonAssistantTextStyles.BigButtonLabel,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (!isTight) {
+                    AdaptiveButtonRow {
+                        modifyButton()
+                        copyButton(AssistantButtonRole.OUTLINE)
                     }
                 }
+            } else if (isTight) {
+                copyButton(AssistantButtonRole.PRIMARY)
             } else {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Button(
-                        onClick = onCopyBody,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = MonAssistantColors.DeepEmerald,
-                            contentColor = Color.White
-                        ),
-                        shape = RoundedCornerShape(20.dp),
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(64.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.ContentCopy,
-                            contentDescription = null,
-                            modifier = Modifier.size(24.dp)
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Copier", style = MonAssistantTextStyles.BigButtonLabel)
-                    }
-
-                    Button(
-                        onClick = onShare,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = MonAssistantColors.EmeraldPressed,
-                            contentColor = Color.White
-                        ),
-                        shape = RoundedCornerShape(20.dp),
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(64.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Share,
-                            contentDescription = null,
-                            modifier = Modifier.size(24.dp)
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Partager", style = MonAssistantTextStyles.BigButtonLabel)
-                    }
+                AdaptiveButtonRow {
+                    copyButton(AssistantButtonRole.PRIMARY)
+                    shareButton()
                 }
-
-                OutlinedButton(
-                    onClick = onModifyByVoice,
-                    shape = RoundedCornerShape(16.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(58.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Mic,
-                        contentDescription = null,
-                        modifier = Modifier.size(22.dp)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text("Modifier à la voix", fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                }
+                modifyButton()
             }
         }
     }
@@ -938,10 +620,10 @@ private fun statusHeadline(state: MainUiState): String {
         VoiceSessionState.SPEAKING -> if (state.isSoundEnabled) {
             "Je te réponds..."
         } else {
-            "Réponse affichée (son coupé)"
+            "Je te réponds par écrit"
         }
         VoiceSessionState.PAUSED -> "En pause"
-        VoiceSessionState.ERROR -> "Petit souci de connexion"
+        VoiceSessionState.ERROR -> "Petit souci"
     }
 }
 

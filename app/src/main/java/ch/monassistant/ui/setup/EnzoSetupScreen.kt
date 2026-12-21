@@ -14,31 +14,25 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
-import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material.icons.rounded.Warning
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
@@ -53,8 +47,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -67,7 +62,12 @@ import ch.monassistant.core.model.ApiKeyValidationResult
 import ch.monassistant.core.model.GeminiModelConfig
 import ch.monassistant.core.model.PermissionSnapshot
 import ch.monassistant.ui.PermissionChecker
+import ch.monassistant.ui.theme.AdaptiveButtonRow
+import ch.monassistant.ui.theme.AssistantButton
+import ch.monassistant.ui.theme.AssistantButtonRole
+import ch.monassistant.ui.theme.GrantedBadge
 import ch.monassistant.ui.theme.MonAssistantColors
+import ch.monassistant.ui.theme.MonAssistantTextStyles
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 
@@ -162,7 +162,7 @@ fun EnzoSetupScreen(
                     Text(
                         text = "INSTALLATION · 1 MINUTE",
                         color = MonAssistantColors.EmeraldInk,
-                        fontSize = 13.sp,
+                        fontSize = 14.sp,
                         fontWeight = FontWeight.Bold,
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
                     )
@@ -196,7 +196,8 @@ fun EnzoSetupScreen(
                     )
                     Text(
                         text = "Stockée uniquement dans le coffre chiffré de ce téléphone.",
-                        style = MaterialTheme.typography.bodyMedium
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MonAssistantColors.InkMuted
                     )
 
                     OutlinedTextField(
@@ -226,16 +227,14 @@ fun EnzoSetupScreen(
                         },
                         colors = OutlinedTextFieldDefaults.colors(
                             focusedBorderColor = MonAssistantColors.DeepEmerald,
-                            unfocusedBorderColor = MonAssistantColors.WarmBorder
+                            unfocusedBorderColor = MonAssistantColors.ControlBorder
                         ),
                         modifier = Modifier.fillMaxWidth()
                     )
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        OutlinedButton(
+                    AdaptiveButtonRow {
+                        AssistantButton(
+                            text = "Coller",
                             onClick = {
                                 val pasted = readClipboardText(context)
                                 if (pasted.isNullOrBlank()) {
@@ -245,21 +244,11 @@ fun EnzoSetupScreen(
                                     onApiKeyChange(pasted.trim())
                                 }
                             },
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 56.dp),
-                            shape = RoundedCornerShape(14.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.ContentPaste,
-                                contentDescription = null,
-                                modifier = Modifier.size(20.dp)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text("Coller")
-                        }
-
-                        OutlinedButton(
+                            role = AssistantButtonRole.OUTLINE,
+                            icon = Icons.Rounded.ContentPaste
+                        )
+                        AssistantButton(
+                            text = "QR code",
                             onClick = {
                                 val options = ScanOptions().apply {
                                     setDesiredBarcodeFormats(ScanOptions.QR_CODE)
@@ -269,53 +258,25 @@ fun EnzoSetupScreen(
                                 }
                                 qrLauncher.launch(options)
                             },
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 56.dp),
-                            shape = RoundedCornerShape(14.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.QrCodeScanner,
-                                contentDescription = null,
-                                modifier = Modifier.size(20.dp)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text("Scanner QR")
-                        }
+                            role = AssistantButtonRole.OUTLINE,
+                            icon = Icons.Rounded.QrCodeScanner
+                        )
                     }
 
                     if (clipboardFeedback != null) {
                         Text(
                             text = clipboardFeedback.orEmpty(),
-                            color = MonAssistantColors.Terracotta,
+                            color = MonAssistantColors.TerracottaInk,
                             style = MaterialTheme.typography.bodyMedium
                         )
                     }
 
-                    Button(
+                    AssistantButton(
+                        text = if (isValidatingKey) "Vérification en cours..." else "Tester la clé",
                         onClick = onValidateKey,
-                        enabled = !isValidatingKey,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = MonAssistantColors.DeepEmerald,
-                            contentColor = Color.White
-                        ),
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 56.dp)
-                    ) {
-                        if (isValidatingKey) {
-                            CircularProgressIndicator(
-                                color = Color.White,
-                                strokeWidth = 2.5.dp,
-                                modifier = Modifier.size(22.dp)
-                            )
-                            Spacer(modifier = Modifier.width(10.dp))
-                            Text("Vérification en cours...")
-                        } else {
-                            Text("Tester la clé", fontWeight = FontWeight.Bold)
-                        }
-                    }
+                        loading = isValidatingKey,
+                        modifier = Modifier.fillMaxWidth()
+                    )
 
                     if (keyValidationResult != null) {
                         val isOk = keyValidationResult.isValid
@@ -330,15 +291,16 @@ fun EnzoSetupScreen(
                             ) {
                                 Text(
                                     text = keyValidationResult.message,
-                                    color = if (isOk) MonAssistantColors.SuccessGreen else MonAssistantColors.ErrorRed,
+                                    color = if (isOk) MonAssistantColors.SuccessInk else MonAssistantColors.ErrorInk,
                                     fontWeight = FontWeight.Bold,
-                                    fontSize = 15.sp
+                                    fontSize = 16.sp
                                 )
                                 if (isOk) {
                                     Text(
                                         text = "Live : ${modelConfig.liveModel}\nExpress : ${modelConfig.fastModel}",
                                         color = MonAssistantColors.InkDark,
-                                        fontSize = 13.sp
+                                        fontSize = 15.sp,
+                                        lineHeight = 21.sp
                                     )
                                 }
                             }
@@ -351,9 +313,10 @@ fun EnzoSetupScreen(
                         ) {
                             Text(
                                 text = "Clé déjà enregistrée · Live : ${modelConfig.liveModel}",
-                                color = MonAssistantColors.SuccessGreen,
+                                color = MonAssistantColors.SuccessInk,
                                 fontWeight = FontWeight.SemiBold,
-                                fontSize = 14.sp,
+                                fontSize = 15.sp,
+                                lineHeight = 21.sp,
                                 modifier = Modifier.padding(12.dp)
                             )
                         }
@@ -374,12 +337,13 @@ fun EnzoSetupScreen(
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
                             text = "2. Permissions Samsung",
-                            style = MaterialTheme.typography.titleLarge
+                            style = MaterialTheme.typography.titleLarge,
+                            modifier = Modifier.weight(1f)
                         )
                         Surface(
                             color = if (grantedCount == 6) {
@@ -393,7 +357,7 @@ fun EnzoSetupScreen(
                                 text = "$grantedCount / 6",
                                 fontWeight = FontWeight.Bold,
                                 color = if (grantedCount == 6) {
-                                    MonAssistantColors.SuccessGreen
+                                    MonAssistantColors.SuccessInk
                                 } else {
                                     MonAssistantColors.InkDark
                                 },
@@ -471,10 +435,10 @@ fun EnzoSetupScreen(
                     )
 
                     PermissionGuideCard(
-                        title = "Batterie « Non restreinte »",
+                        title = "Batterie «\u00A0Non restreinte\u00A0»",
                         description = "Indispensable sur Samsung One UI pour garder la bulle active.",
                         isGranted = permissions.isBatteryUnrestricted,
-                        actionLabel = "Désactiver limite",
+                        actionLabel = "Autoriser",
                         onAction = {
                             val opened = runCatching {
                                 context.startActivity(PermissionChecker.batteryOptimizationIntent(context))
@@ -504,44 +468,31 @@ fun EnzoSetupScreen(
                         Icon(
                             imageVector = Icons.Rounded.Warning,
                             contentDescription = null,
-                            tint = MonAssistantColors.Terracotta
+                            tint = MonAssistantColors.TerracottaInk
                         )
                         Text(
                             text = "Pour une expérience complète, teste la clé API et active au moins Micro, Bulle et Accessibilité.",
                             color = MonAssistantColors.InkDark,
-                            fontSize = 14.sp
+                            fontSize = 16.sp,
+                            lineHeight = 23.sp
                         )
                     }
                 }
             }
 
             // STEP 3: Ready for Dad
-            Button(
+            AssistantButton(
+                text = "Prêt pour mon père",
                 onClick = {
                     PermissionChecker.startOverlayServiceIfPermitted(context)
                     onCompleteSetup()
                 },
                 enabled = !isValidatingKey,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = MonAssistantColors.DeepEmerald,
-                    contentColor = Color.White
-                ),
-                shape = RoundedCornerShape(18.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(64.dp)
-            ) {
-                Text(
-                    text = "Prêt pour mon père",
-                    fontSize = 20.sp,
-                    fontWeight = FontWeight.Bold
-                )
-                Spacer(modifier = Modifier.width(10.dp))
-                Icon(
-                    imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
-                    contentDescription = null
-                )
-            }
+                trailingIcon = Icons.AutoMirrored.Rounded.ArrowForward,
+                minHeight = 68.dp,
+                textStyle = MonAssistantTextStyles.BigButtonLabel,
+                modifier = Modifier.fillMaxWidth()
+            )
 
             Spacer(modifier = Modifier.height(12.dp))
         }
@@ -556,8 +507,25 @@ private fun PermissionGuideCard(
     actionLabel: String,
     onAction: () -> Unit
 ) {
+    // Petit écran ou grosse police : le bouton passe sous le texte au lieu de l'écraser.
+    val isNarrow = LocalConfiguration.current.screenWidthDp / LocalDensity.current.fontScale < 350f
+    val status: @Composable (Modifier) -> Unit = { statusModifier ->
+        if (isGranted) {
+            GrantedBadge()
+        } else {
+            AssistantButton(
+                text = actionLabel,
+                onClick = onAction,
+                role = AssistantButtonRole.SOFT,
+                minHeight = 50.dp,
+                textStyle = MonAssistantTextStyles.ButtonLabel.copy(fontSize = 16.sp),
+                modifier = statusModifier
+            )
+        }
+    }
+
     Surface(
-        color = if (isGranted) MonAssistantColors.SuccessSoft.copy(alpha = 0.55f) else MonAssistantColors.WarmPaper,
+        color = MonAssistantColors.WarmPaper,
         shape = RoundedCornerShape(16.dp),
         border = BorderStroke(
             width = 1.dp,
@@ -565,47 +533,35 @@ private fun PermissionGuideCard(
         ),
         modifier = Modifier.fillMaxWidth()
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 12.dp),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-            verticalAlignment = Alignment.CenterVertically
+        Column(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(2.dp)
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = title,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 17.sp,
-                    color = MonAssistantColors.InkDark
-                )
-                Text(
-                    text = description,
-                    fontSize = 14.sp,
-                    lineHeight = 19.sp,
-                    color = MonAssistantColors.InkMuted
-                )
-            }
-
-            if (isGranted) {
-                Icon(
-                    imageVector = Icons.Rounded.CheckCircle,
-                    contentDescription = "Activé",
-                    tint = MonAssistantColors.SuccessGreen,
-                    modifier = Modifier.size(32.dp)
-                )
-            } else {
-                OutlinedButton(
-                    onClick = onAction,
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.heightIn(min = 48.dp)
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
-                    Text(actionLabel, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        text = title,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 18.sp,
+                        lineHeight = 24.sp,
+                        color = MonAssistantColors.InkDark
+                    )
+                    Text(
+                        text = description,
+                        fontSize = 15.sp,
+                        lineHeight = 21.sp,
+                        color = MonAssistantColors.InkMuted
+                    )
                 }
+                if (isGranted || !isNarrow) status(Modifier.widthIn(min = 112.dp))
             }
+            if (!isGranted && isNarrow) status(Modifier.fillMaxWidth())
         }
     }
 }

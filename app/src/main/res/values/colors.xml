@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Mêmes teintes que MonAssistantColors (Compose), pour la bulle et la barre Express. -->
+<resources>
+    <color name="paper">#F7F4EE</color>
+    <color name="surface">#FFFFFF</color>
+    <color name="surface_variant">#EFEAE0</color>
+    <color name="border">#DDD6C7</color>
+    <color name="control_border">#857D6C</color>
+    <color name="emerald">#165B4C</color>
+    <color name="emerald_ink">#0B3B30</color>
+    <color name="ink">#1B1F1D</color>
+    <color name="marker">#FDE68A</color>
+</resources>

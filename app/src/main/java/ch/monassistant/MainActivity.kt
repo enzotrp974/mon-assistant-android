@@ -131,7 +131,8 @@ class MainActivity : ComponentActivity() {
                         onDeleteMemory = viewModel::deleteMemory,
                         onRefreshPermissions = viewModel::refreshPermissions,
                         onResetDadOnboarding = viewModel::resetDadOnboarding,
-                        onReopenEnzoSetup = viewModel::reopenEnzoSetup
+                        onReopenEnzoSetup = viewModel::reopenEnzoSetup,
+                        onPreviewKaraoke = viewModel::loadDemoDraft
                     )
                 }
             }

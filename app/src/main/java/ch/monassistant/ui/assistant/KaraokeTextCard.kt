@@ -1,18 +1,21 @@
 package ch.monassistant.ui.assistant
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -23,11 +26,15 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.text.TextLayoutResult
-import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import ch.monassistant.core.model.DraftLanguage
@@ -35,103 +42,165 @@ import ch.monassistant.core.model.KaraokeState
 import ch.monassistant.ui.theme.MonAssistantColors
 import ch.monassistant.ui.theme.MonAssistantTextStyles
 
+/**
+ * La feuille de papier : objet éventuel, puis texte lu mot à mot. Elle n'a pas de défilement
+ * propre ; c'est l'écran qui défile, et le mot lu est ramené dans la partie visible.
+ */
 @Composable
 fun KaraokeTextCard(
     text: String,
-    language: DraftLanguage,
     karaokeState: KaraokeState,
     modifier: Modifier = Modifier,
-    maxTextHeight: Dp = 360.dp
+    language: DraftLanguage? = null,
+    subject: String? = null,
+    onCopySubject: ((String) -> Unit)? = null
 ) {
-    val scrollState = rememberScrollState()
-    var textLayoutResult by remember(text) { mutableStateOf<TextLayoutResult?>(null) }
-
-    val isMatchingKaraoke = karaokeState.isSpeaking &&
-        karaokeState.text == text &&
-        karaokeState.highlightStart in 0 until karaokeState.highlightEnd &&
-        karaokeState.highlightEnd <= text.length
-
-    val annotatedText = remember(text, isMatchingKaraoke, karaokeState.highlightStart, karaokeState.highlightEnd) {
-        buildAnnotatedString {
-            append(text)
-            if (isMatchingKaraoke) {
-                addStyle(
-                    style = SpanStyle(
-                        background = MonAssistantColors.KaraokeHighlightBg,
-                        color = MonAssistantColors.InkDark,
-                        fontWeight = FontWeight.Bold
-                    ),
-                    start = karaokeState.highlightStart,
-                    end = karaokeState.highlightEnd
-                )
-            }
-        }
-    }
-
-    LaunchedEffect(isMatchingKaraoke, karaokeState.highlightStart, textLayoutResult) {
-        val layout = textLayoutResult ?: return@LaunchedEffect
-        if (!isMatchingKaraoke) return@LaunchedEffect
-        val safeOffset = karaokeState.highlightStart.coerceIn(0, (text.length - 1).coerceAtLeast(0))
-        if (text.isEmpty()) return@LaunchedEffect
-        val line = layout.getLineForOffset(safeOffset)
-        val lineTop = layout.getLineTop(line).toInt()
-        val targetScroll = (lineTop - 96).coerceAtLeast(0)
-        scrollState.animateScrollTo(targetScroll)
-    }
-
-    Card(
-        colors = CardDefaults.cardColors(containerColor = MonAssistantColors.CrispWhite),
+    val isReading = karaokeState.isSpeaking && karaokeState.text == text
+    Surface(
+        color = MonAssistantColors.CrispWhite,
         shape = RoundedCornerShape(24.dp),
         border = BorderStroke(
-            width = if (isMatchingKaraoke) 2.dp else 1.dp,
-            color = if (isMatchingKaraoke) MonAssistantColors.DeepEmerald else MonAssistantColors.WarmBorder
+            width = 1.5.dp,
+            color = if (isReading) MonAssistantColors.DeepEmerald else MonAssistantColors.WarmBorder
         ),
+        shadowElevation = 2.dp,
         modifier = modifier.fillMaxWidth()
     ) {
         Column(
-            modifier = Modifier.padding(20.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+            modifier = Modifier.padding(horizontal = 20.dp, vertical = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Surface(
-                    color = if (isMatchingKaraoke) {
-                        MonAssistantColors.KaraokeHighlightBg
-                    } else {
-                        MonAssistantColors.EmeraldSoft
-                    },
-                    shape = RoundedCornerShape(50)
-                ) {
+            if (language != null) {
+                Text(
+                    text = if (isReading) "Je lis · ${language.displayName}" else language.displayName,
+                    fontSize = 16.sp,
+                    lineHeight = 22.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = if (isReading) MonAssistantColors.EmeraldInk else MonAssistantColors.InkMuted
+                )
+            }
+
+            if (!subject.isNullOrBlank()) {
+                // L'icône est sur la ligne du libellé : l'objet garde toute la largeur de la feuille.
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = "Objet",
+                            fontSize = 16.sp,
+                            lineHeight = 22.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MonAssistantColors.InkMuted,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (onCopySubject != null) {
+                            IconButton(
+                                onClick = { onCopySubject(subject) },
+                                modifier = Modifier.size(52.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.ContentCopy,
+                                    contentDescription = "Copier l'objet",
+                                    tint = MonAssistantColors.DeepEmerald,
+                                    modifier = Modifier.size(24.dp)
+                                )
+                            }
+                        }
+                    }
                     Text(
-                        text = if (isMatchingKaraoke) {
-                            "Lecture en cours · ${language.displayName}"
-                        } else {
-                            language.displayName
-                        },
-                        color = MonAssistantColors.InkDark,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                        text = subject,
+                        style = MonAssistantTextStyles.DraftSubject,
+                        color = MonAssistantColors.InkDark
+                    )
+                }
+                HorizontalDivider(color = MonAssistantColors.WarmBorder)
+            }
+
+            KaraokeText(text = text, karaokeState = karaokeState)
+        }
+    }
+}
+
+/** Mot en cours de lecture, ou `null` si rien n'est lu ou si la plage ne correspond pas à [text]. */
+internal fun activeKaraokeRange(state: KaraokeState, text: String): TextRange? {
+    if (!state.isSpeaking || state.text != text) return null
+    if (state.highlightStart !in 0 until state.highlightEnd || state.highlightEnd > text.length) return null
+    return TextRange(state.highlightStart, state.highlightEnd)
+}
+
+/**
+ * Le surligneur est dessiné derrière le texte, sans toucher à la graisse : passer un mot en gras
+ * changerait sa largeur et ferait sauter les lignes pendant la lecture.
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun KaraokeText(
+    text: String,
+    karaokeState: KaraokeState,
+    style: TextStyle = MonAssistantTextStyles.DraftBody
+) {
+    var layout by remember(text) { mutableStateOf<TextLayoutResult?>(null) }
+    val requester = remember { BringIntoViewRequester() }
+    val active = activeKaraokeRange(karaokeState, text)
+    val currentLayout = layout
+    val activeLine = if (active != null && currentLayout != null) {
+        currentLayout.getLineForOffset(active.start)
+    } else {
+        null
+    }
+
+    // Suit la lecture ligne par ligne, avec une ligne d'avance pour que l'œil arrive avant la voix.
+    LaunchedEffect(activeLine, currentLayout) {
+        if (activeLine == null || currentLayout == null) return@LaunchedEffect
+        val firstLine = (activeLine - 1).coerceAtLeast(0)
+        val lastLine = (activeLine + 1).coerceAtMost(currentLayout.lineCount - 1)
+        requester.bringIntoView(
+            Rect(
+                left = 0f,
+                top = currentLayout.getLineTop(firstLine),
+                right = currentLayout.size.width.toFloat(),
+                bottom = currentLayout.getLineBottom(lastLine)
+            )
+        )
+    }
+
+    Text(
+        text = text,
+        style = style,
+        color = MonAssistantColors.InkDark,
+        onTextLayout = { layout = it },
+        modifier = Modifier
+            .fillMaxWidth()
+            .bringIntoViewRequester(requester)
+            .drawBehind {
+                val measured = layout ?: return@drawBehind
+                if (active == null) return@drawBehind
+                val padX = 5.dp.toPx()
+                val radius = CornerRadius(7.dp.toPx())
+                markerRects(measured, text, active).forEach { word ->
+                    val inset = word.height * 0.08f
+                    drawRoundRect(
+                        color = MonAssistantColors.KaraokeHighlightBg,
+                        topLeft = Offset(word.left - padX, word.top + inset),
+                        size = Size(word.width + padX * 2, word.height - inset * 2),
+                        cornerRadius = radius
                     )
                 }
             }
+    )
+}
 
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 120.dp, max = maxTextHeight)
-                    .verticalScroll(scrollState)
-            ) {
-                Text(
-                    text = annotatedText,
-                    style = MonAssistantTextStyles.DraftBody,
-                    onTextLayout = { textLayoutResult = it },
-                    modifier = Modifier.fillMaxWidth()
-                )
-            }
-        }
+/** Un rectangle par ligne touchée par [range], espaces de bord exclus. */
+private fun markerRects(layout: TextLayoutResult, text: String, range: TextRange): List<Rect> {
+    if (range.end > layout.layoutInput.text.length) return emptyList()
+    val firstLine = layout.getLineForOffset(range.start)
+    val lastLine = layout.getLineForOffset(range.end - 1)
+    return (firstLine..lastLine).mapNotNull { line ->
+        val from = maxOf(range.start, layout.getLineStart(line))
+        val to = minOf(range.end, layout.getLineEnd(line))
+        val visible = (from until to).filterNot { text[it].isWhitespace() }
+        if (visible.isEmpty()) return@mapNotNull null
+        val first = layout.getBoundingBox(visible.first())
+        val last = layout.getBoundingBox(visible.last())
+        Rect(first.left, first.top, last.right, first.bottom)
     }
 }
