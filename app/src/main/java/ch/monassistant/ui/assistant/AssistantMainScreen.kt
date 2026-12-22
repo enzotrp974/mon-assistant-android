@@ -78,6 +78,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import ch.monassistant.core.model.DraftCheckStatus
 import ch.monassistant.core.model.DraftLanguage
 import ch.monassistant.core.model.DraftMessage
 import ch.monassistant.core.model.QuickRewriteAction
@@ -732,7 +733,7 @@ private fun DraftReviewContent(
                         // Laisse la place à l'ombre de la feuille.
                         modifier = Modifier.padding(horizontal = 2.dp, vertical = 2.dp)
                     )
-                    DraftChecksCard(draft.checks)
+                    DraftChecksCard(draft.checks.filterNot { it.status == DraftCheckStatus.TO_CONFIRM })
                     if (isTight && !isGuided) {
                         QuickRewriteChipsRow(
                             language = draft.language,
@@ -746,6 +747,9 @@ private fun DraftReviewContent(
                     }
                 }
             }
+
+            val doubts = draft.checks.filter { it.status == DraftCheckStatus.TO_CONFIRM }
+            if (!isGuided) DraftDoubtBanner(doubts)
 
             if (!isTight && !isGuided) {
                 QuickRewriteChipsRow(
@@ -975,7 +979,7 @@ private fun friendlyAppLabel(snapshot: ScreenContextSnapshot): String {
     }
 }
 
-private fun buildCopyText(draft: DraftMessage): String {
+internal fun buildCopyText(draft: DraftMessage): String {
     val subject = draft.subject?.trim().orEmpty()
     return if (subject.isNotEmpty()) {
         "$subject\n\n${draft.body}"

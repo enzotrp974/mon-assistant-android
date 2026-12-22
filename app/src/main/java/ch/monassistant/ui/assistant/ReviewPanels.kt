@@ -38,7 +38,10 @@ import ch.monassistant.ui.theme.MonAssistantColors
 @Composable
 internal fun ReviewListeningPanel(state: MainUiState, modifier: Modifier = Modifier) {
     val isAsking = state.reviewPhase == ReviewPhase.ASKING
+    val doubt = state.currentDraft?.checks?.firstOrNull { it.status == DraftCheckStatus.TO_CONFIRM }
+        ?.let { check -> "À vérifier : ${check.detail.ifBlank { check.label }}" }
     val headline = when {
+        isAsking && doubt != null -> "Qu'est-ce que je mets ?"
         isAsking -> "C'est bon pour toi ?"
         state.isProofreading -> "Je vérifie les noms..."
         state.sessionState == VoiceSessionState.CONNECTING -> "Une seconde..."
@@ -47,12 +50,10 @@ internal fun ReviewListeningPanel(state: MainUiState, modifier: Modifier = Modif
         else -> "Je t'écoute"
     }
     val isListening = state.sessionState == VoiceSessionState.LISTENING
-    val doubt = state.currentDraft?.checks?.firstOrNull { it.status == DraftCheckStatus.TO_CONFIRM }
-        ?.let { check -> "À vérifier : ${check.detail.ifBlank { check.label }}" }
     val detail = when {
         isAsking -> doubt ?: "Dis « c'est bon », ou ce que tu veux changer."
-        state.sessionState == VoiceSessionState.SPEAKING && state.lastAssistantMessage.isNotBlank() ->
-            state.lastAssistantMessage
+        // Sa question reste écrite jusqu'à ce qu'il réponde : son coupé, c'est son seul moyen de la connaître.
+        state.lastAssistantMessage.isNotBlank() -> state.lastAssistantMessage
         isListening && state.lastUserTranscript.isBlank() -> doubt ?: "Dis « c'est bon », ou ce que tu veux changer."
         state.lastUserTranscript.isNotBlank() -> "« ${state.lastUserTranscript} »"
         else -> null
@@ -88,6 +89,26 @@ internal fun ReviewListeningPanel(state: MainUiState, modifier: Modifier = Modif
     }
 }
 
+/** Un doute reste toujours visible, au-dessus des boutons : son coupé, rien d'autre ne le lui dirait. */
+@Composable
+internal fun DraftDoubtBanner(doubts: List<DraftCheck>, modifier: Modifier = Modifier) {
+    if (doubts.isEmpty()) return
+    Surface(
+        color = MonAssistantColors.TerracottaSoft,
+        shape = RoundedCornerShape(20.dp),
+        modifier = modifier
+            .fillMaxWidth()
+            .semantics { liveRegion = LiveRegionMode.Polite }
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            doubts.take(2).forEach { doubt -> CheckLine(doubt) }
+        }
+    }
+}
+
 /** Ce qui a vraiment été vérifié dans le message, et ce qui ne l'est pas. */
 @Composable
 internal fun DraftChecksCard(checks: List<DraftCheck>, modifier: Modifier = Modifier) {
@@ -116,7 +137,7 @@ private fun CheckLine(check: DraftCheck) {
                 check.detail.replaceFirstChar { it.uppercase() }.ifBlank { "À confirmer" }
             )
         DraftCheckStatus.NOT_CHECKED ->
-            CheckLook(Icons.Rounded.CloudOff, MonAssistantColors.InkMuted, "Pas vérifiés, je n'ai pas eu internet")
+            CheckLook(Icons.Rounded.CloudOff, MonAssistantColors.InkMuted, "Je n'ai pas pu les vérifier sur internet")
     }
     Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
         Icon(imageVector = look.icon, contentDescription = null, tint = look.tint, modifier = Modifier.size(28.dp))

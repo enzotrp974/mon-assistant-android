@@ -73,7 +73,9 @@ data class ScreenContextSnapshot(
     val capturedAtMs: Long = 0L,
     val recentNotifications: List<NotificationSnippet> = emptyList(),
     /** Vrai quand [existingDraft] est le message affiché à l'écran, que l'utilisateur veut retoucher. */
-    val isReviewingDraft: Boolean = false
+    val isReviewingDraft: Boolean = false,
+    /** Noms ou dates de ce message qu'il n'a pas encore confirmés. */
+    val pendingDoubts: List<String> = emptyList()
 ) {
     val hasTargetField: Boolean
         get() = packageName.isNotBlank() && kind != AppContextKind.STANDALONE && !isSensitive
@@ -89,7 +91,11 @@ data class DraftMessage(
     val targetPackage: String? = null,
     val createdAtMs: Long = System.currentTimeMillis(),
     val checks: List<DraftCheck> = emptyList()
-)
+) {
+    /** Ce qu'il faut encore lui demander, en clair : « mardi 14 janvier : le 14 janvier est un jeudi ». */
+    val doubts: List<String>
+        get() = checks.filter { it.status == DraftCheckStatus.TO_CONFIRM }.map { "${it.label} : ${it.detail}" }
+}
 
 @Serializable
 enum class DraftCheckStatus {
@@ -175,6 +181,9 @@ sealed interface VoiceUiEvent {
 
     /** Le brouillon est écrit ; ses noms, adresses et dates sont en cours de vérification. */
     data object ProofreadingStarted : VoiceUiEvent
+
+    /** Gemini a retiré son brouillon avant la fin de la vérification : rien ne va s'afficher. */
+    data object ProofreadingCancelled : VoiceUiEvent
 
     /** L'utilisateur a dit à voix haute que le message lui convient. */
     data object DraftAccepted : VoiceUiEvent

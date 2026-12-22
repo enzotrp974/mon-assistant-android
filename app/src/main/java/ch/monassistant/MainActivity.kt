@@ -20,6 +20,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import ch.monassistant.core.model.DraftMessage
 import ch.monassistant.core.runtime.LaunchIntents
 import ch.monassistant.core.runtime.MonAssistantRuntime
+import ch.monassistant.ui.assistant.buildCopyText
 import ch.monassistant.ui.AppRoute
 import ch.monassistant.ui.MainViewModel
 import ch.monassistant.ui.PermissionChecker
@@ -202,13 +203,14 @@ class MainActivity : ComponentActivity() {
 
     private fun copyDraft(draft: DraftMessage) {
         val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-        clipboard?.setPrimaryClip(ClipData.newPlainText("Mon Assistant", draft.body))
+        clipboard?.setPrimaryClip(ClipData.newPlainText("Mon Assistant", buildCopyText(draft)))
     }
 
     private fun handleInsertCurrentDraft() {
         val draft = viewModel.uiState.value.currentDraft ?: return
         if (!MonAssistantRuntime.isAccessibilityConnected()) {
             copyDraft(draft)
+            viewModel.stopVoiceSession()
             viewModel.showInsertionFeedback(
                 "Je n'ai pas pu le coller tout seul. Il est copié : reste appuyé dans ton message, puis « Coller ».",
                 isWarning = true

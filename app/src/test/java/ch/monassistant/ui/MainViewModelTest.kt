@@ -737,6 +737,64 @@ class MainViewModelTest {
     }
 
     @Test
+    fun `with a doubt it asks what to write and never suggests saying it is fine`() = runTest {
+        val vm = viewModelListeningTo(
+            simpleDraft.copy(checks = listOf(DraftCheck("mardi 14", DraftCheckStatus.TO_CONFIRM, "c'est un jeudi")))
+        )
+        assertTrue(karaokeReader.speakCalls.last().text.endsWith("Qu'est-ce que je mets ?"))
+
+        // Une session rouverte plus tard doit connaître ce doute, pas seulement le texte.
+        vm.stopVoiceSession()
+        vm.modifyDraftByVoice()
+        runCurrent()
+        assertEquals(listOf("mardi 14 : c'est un jeudi"), liveSession.lastStartedContext?.pendingDoubts)
+    }
+
+    @Test
+    fun `an error closes the microphone for good`() = runTest {
+        val vm = viewModelListeningTo(simpleDraft)
+        liveSession.emitEvent(VoiceUiEvent.SessionError("Pas de connexion"))
+        runCurrent()
+        liveSession.setPaused(false)
+        runCurrent()
+
+        assertEquals(VoiceSessionState.ERROR, vm.uiState.value.sessionState)
+        assertEquals("Pas de connexion", vm.uiState.value.insertionFeedback)
+        assertEquals(ReviewPhase.OFF, vm.uiState.value.reviewPhase)
+        assertTrue(liveSession.stoppedCount > 0)
+    }
+
+    @Test
+    fun `its question stays written until he answers`() = runTest {
+        val vm = viewModelListeningTo(simpleDraft)
+        assertEquals("", vm.uiState.value.lastAssistantMessage)
+        liveSession.emitEvent(VoiceUiEvent.TranscriptAssistant("Tu veux quelle heure ?"))
+        runCurrent()
+        assertEquals("Tu veux quelle heure ?", vm.uiState.value.lastAssistantMessage)
+        liveSession.emitEvent(VoiceUiEvent.TranscriptUser("Dix heures"))
+        runCurrent()
+        assertEquals("", vm.uiState.value.lastAssistantMessage)
+    }
+
+    @Test
+    fun `yesterday's mail cannot be pasted into another conversation`() = runTest {
+        val vm = viewModelListeningTo(simpleDraft)
+        val regie = PinnedInsertionTarget("com.google.android.gm", "body", windowFingerprint = "Régie")
+        val paulo = PinnedInsertionTarget("com.whatsapp", "entry", windowFingerprint = "Paulo")
+
+        vm.onLaunchIntent(LaunchIntents.MODE_LIVE_CONTEXT, false, mailContext, regie)
+        vm.loadDemoDraft()
+        vm.onLaunchIntent(LaunchIntents.MODE_LIVE_CONTEXT, false, mailContext, regie)
+        runCurrent()
+        assertTrue("même conversation : son message reste là", vm.uiState.value.currentDraft != null)
+
+        vm.onLaunchIntent(LaunchIntents.MODE_LIVE_CONTEXT, false, mailContext, paulo)
+        runCurrent()
+        assertEquals(null, vm.uiState.value.currentDraft)
+        assertTrue(vm.uiState.value.recentDrafts.any { it.id == "d1" })
+    }
+
+    @Test
     fun `a dropped connection during reading reopens silently on the same draft`() = runTest {
         memoryRepo.seedProfile(UserProfile(enzoSetupCompleted = true, dadOnboardingCompleted = true))
         val vm = createViewModel()

@@ -1,6 +1,7 @@
 package ch.monassistant.ai
 
 import ch.monassistant.audio.MediaAudioEngine
+import ch.monassistant.audio.VoiceActivity
 import ch.monassistant.core.contracts.ContactsLookup
 import ch.monassistant.core.contracts.DraftProofreader
 import ch.monassistant.core.contracts.LiveAssistantSession
@@ -52,6 +53,7 @@ import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.util.Base64
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -105,7 +107,16 @@ class GeminiLiveSession(
     @Volatile
     private var reviewableDraft = false
     @Volatile
+    private var shownDraft: DraftMessage? = null
+    @Volatile
     private var draftShownAtNanos = 0L
+
+    /** Un « c'est bon » dit devant un doute est revérifié une fois, jamais deux. */
+    @Volatile
+    private var hasInsistedOnDoubt = false
+
+    private val cancelledToolCalls: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private val voiceActivity = VoiceActivity()
 
     @Volatile
     private var restTools = RestTools.SEARCH_WITH_SERVER_FLAG
@@ -189,6 +200,9 @@ class GeminiLiveSession(
         proofreadingCount.set(0)
         resumptionHandle = null
         reviewableDraft = context.isReviewingDraft
+        shownDraft = null
+        hasInsistedOnDoubt = false
+        cancelledToolCalls.clear()
         restTools = RestTools.SEARCH_WITH_SERVER_FLAG
         pendingTextTurns.clear()
         clearTranscriptBuffers()
@@ -307,17 +321,18 @@ class GeminiLiveSession(
         return object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 if (!active.get() || this@GeminiLiveSession.webSocket !== webSocket) return
-                val systemPrompt = PromptBuilder.buildLiveSystemInstruction(
-                    context = currentContext,
-                    profile = currentProfile,
-                    memories = currentMemories
-                )
+                val handle = resumptionHandle.takeIf { conversationTuning.get() }
+                val systemPrompt = if (handle == null) {
+                    buildInstructionWithConversationSoFar()
+                } else {
+                    PromptBuilder.buildLiveSystemInstruction(currentContext, currentProfile, currentMemories)
+                }
                 val setupJson = LiveProtocolParser.buildSetupMessage(
                     model = currentModelConfig.liveModel,
                     voiceName = currentProfile.preferredVoiceName.ifBlank { currentModelConfig.voiceName },
                     systemInstruction = systemPrompt,
                     withConversationTuning = conversationTuning.get(),
-                    resumptionHandle = resumptionHandle
+                    resumptionHandle = handle
                 )
                 webSocket.send(setupJson)
             }
@@ -349,12 +364,7 @@ class GeminiLiveSession(
                 if (!active.get() || this@GeminiLiveSession.webSocket !== webSocket) return
                 val code = response?.code
                 if (code == 401 || code == 403) {
-                    active.set(false)
-                    audioEngine.stop()
-                    _stateFlow.value = VoiceSessionState.ERROR
-                    emitEvent(
-                        VoiceUiEvent.SessionError(KEY_REFUSED_MESSAGE)
-                    )
+                    endWithError(KEY_REFUSED_MESSAGE)
                     return
                 }
                 handleLiveDisconnect(
@@ -413,9 +423,33 @@ class GeminiLiveSession(
         return true
     }
 
+    /** Une erreur affichée ferme aussi le micro : sinon il parlerait à une app qui ne répond plus. */
+    private fun endWithError(message: String) {
+        active.set(false)
+        audioEngine.stop()
+        _stateFlow.value = VoiceSessionState.ERROR
+        emitEvent(VoiceUiEvent.SessionError(message))
+    }
+
+    private fun contextWithShownDraft(): ScreenContextSnapshot = shownDraft?.let {
+        currentContext.copy(
+            existingDraft = it.body,
+            existingSubject = it.subject.orEmpty(),
+            isReviewingDraft = true,
+            pendingDoubts = it.doubts
+        )
+    } ?: currentContext
+
+    /** Sans reprise possible côté Gemini, la nouvelle connexion doit connaître le brouillon et ce qui s'est dit. */
+    private fun buildInstructionWithConversationSoFar(): String {
+        val turns = synchronized(fallbackLock) { liveTranscriptTurns.toList() }
+        return PromptBuilder.buildLiveSystemInstruction(contextWithShownDraft(), currentProfile, currentMemories) +
+            PromptBuilder.buildConversationSoFar(turns)
+    }
+
     /** Coupure en pleine conversation : on la reprend où elle en était, avec la même voix. */
     private fun resumeConversation(scope: CoroutineScope): Boolean {
-        if (resumptionHandle.isNullOrBlank() || fallbackMode.get()) return false
+        if (fallbackMode.get()) return false
         if (!setupCompleted.get() || resumeAttempts.incrementAndGet() > MAX_RESUME_ATTEMPTS) return false
         setupCompleted.set(false)
         audioEngine.flushPlayback()
@@ -478,14 +512,22 @@ class GeminiLiveSession(
                 is LiveServerEvent.ToolCall -> {
                     _stateFlow.value = VoiceSessionState.THINKING
                     scope.launch {
-                        val responses = executeToolCalls(event.calls)
+                        val responses = executeToolCalls(event.calls).filterNot { it.id in cancelledToolCalls }
+                        if (responses.isEmpty()) {
+                            // Gemini a annulé sa demande (il a repris la parole) : répondre couperait la connexion.
+                            if (active.get() && proofreadingCount.get() == 0) {
+                                emitEvent(VoiceUiEvent.ProofreadingCancelled)
+                                showWaitingState()
+                            }
+                            return@launch
+                        }
                         if (active.get() && !fallbackMode.get() && this@GeminiLiveSession.webSocket === socket) {
                             socket.send(LiveProtocolParser.buildToolResponse(responses))
-                            if (event.calls.all { it.name in TOOLS_WITHOUT_REPLY }) showWaitingState()
+                            if (responses.none(::needsSpokenReply)) showWaitingState()
                         }
                     }
                 }
-                is LiveServerEvent.ToolCallCancellation -> Unit
+                is LiveServerEvent.ToolCallCancellation -> cancelledToolCalls.addAll(event.ids)
                 is LiveServerEvent.SessionResumption -> resumptionHandle = event.handle
                 // Google prévient avant de couper : la reprise se fait quand la connexion se ferme vraiment.
                 is LiveServerEvent.GoAway -> Unit
@@ -522,8 +564,9 @@ class GeminiLiveSession(
         return audioEngine.start(
             onAudioCaptured = { pcm16k ->
                 if (!active.get() || paused.get()) return@start
+                val isVoice = voiceActivity.isVoice(MediaAudioEngine.computeNormalizedRms(pcm16k))
                 if (fallbackMode.get()) {
-                    onFallbackAudioCaptured(pcm16k)
+                    onFallbackAudioCaptured(pcm16k, isVoice)
                 } else if (setupCompleted.get()) {
                     val ws = webSocket ?: return@start
                     ws.send(LiveProtocolParser.buildRealtimeAudioInput(pcm16k))
@@ -542,7 +585,7 @@ class GeminiLiveSession(
         val responses = mutableListOf<LiveFunctionResponsePayload>()
         for (call in calls) {
             val resultObj = when (call.name) {
-                LiveProtocolParser.TOOL_PROPOSE_DRAFT -> handleProposeDraftTool(call.args)
+                LiveProtocolParser.TOOL_PROPOSE_DRAFT -> handleProposeDraftTool(call.id, call.args)
                 LiveProtocolParser.TOOL_FINISH_DRAFT -> handleFinishDraftTool()
                 LiveProtocolParser.TOOL_SAVE_PROFILE -> handleSaveProfileTool(call.args)
                 LiveProtocolParser.TOOL_SEARCH_CONTACTS -> handleSearchContactsTool(call.args)
@@ -560,7 +603,7 @@ class GeminiLiveSession(
         return responses
     }
 
-    private suspend fun handleProposeDraftTool(args: JsonObject): JsonObject {
+    private suspend fun handleProposeDraftTool(callId: String, args: JsonObject): JsonObject {
         val body = args.stringArg("body").trim()
         if (body.isBlank()) {
             return buildJsonObject {
@@ -589,7 +632,7 @@ class GeminiLiveSession(
         val requestNumber = latestDraftRequest.incrementAndGet()
         val draft = proofreadBeforeShowing(written)
         // Il a déjà demandé autre chose pendant la vérification : seul le dernier brouillon compte.
-        if (requestNumber != latestDraftRequest.get() || !active.get()) {
+        if (requestNumber != latestDraftRequest.get() || callId in cancelledToolCalls || !active.get()) {
             return buildJsonObject {
                 put("status", "replaced_by_newer_draft")
                 put("scheduling", "SILENT")
@@ -598,7 +641,11 @@ class GeminiLiveSession(
 
         runCatching { memoryRepository.saveRecentDraft(draft) }
         reviewableDraft = true
+        shownDraft = draft
         draftShownAtNanos = System.nanoTime()
+        hasInsistedOnDoubt = false
+        // Avant de répondre à Gemini : sinon sa voix pourrait démarrer par-dessus la lecture.
+        if (!isMutedFlow.value) setPaused(true)
         emitEvent(VoiceUiEvent.DraftProposed(draft))
 
         return buildJsonObject {
@@ -606,9 +653,7 @@ class GeminiLiveSession(
             put("displayed_body", draft.body)
             draft.subject?.let { put("displayed_subject", it) }
             put("to_confirm_with_user", buildJsonArray {
-                draft.checks.filter { it.status == DraftCheckStatus.TO_CONFIRM }.forEach {
-                    add(JsonPrimitive("${it.label} : ${it.detail}"))
-                }
+                draft.doubts.forEach { add(JsonPrimitive(it)) }
             })
             put(
                 "instruction",
@@ -651,12 +696,30 @@ class GeminiLiveSession(
     private fun handleFinishDraftTool(): JsonObject {
         val isJustShown = System.nanoTime() - draftShownAtNanos < MIN_NANOS_BEFORE_ACCEPT
         val accepted = reviewableDraft && !paused.get() && proofreadingCount.get() == 0 && !isJustShown
+        val doubts = contextWithShownDraft().pendingDoubts
+        if (accepted && doubts.isNotEmpty() && !hasInsistedOnDoubt) {
+            hasInsistedOnDoubt = true
+            return buildJsonObject {
+                put("status", STATUS_DOUBT_PENDING)
+                put("to_confirm_with_user", buildJsonArray { doubts.forEach { add(JsonPrimitive(it)) } })
+                put(
+                    "instruction",
+                    "S'il vient de trancher ce point clairement, corrige avec `propose_draft`, ou rappelle " +
+                        "`finish_draft` s'il veut garder le texte tel quel. Sinon, pose-lui la question en une phrase très simple."
+                )
+            }
+        }
         if (accepted) emitEvent(VoiceUiEvent.DraftAccepted)
         return buildJsonObject {
             put("status", if (accepted) "accepted" else "too_early")
             put("scheduling", "SILENT")
         }
     }
+
+    /** Après un brouillon ou une validation, le téléphone prend le relais ; un doute, lui, demande une question. */
+    private fun needsSpokenReply(response: LiveFunctionResponsePayload): Boolean =
+        response.name !in TOOLS_WITHOUT_REPLY ||
+            (response.response["status"] as? JsonPrimitive)?.content == STATUS_DOUBT_PENDING
 
     private suspend fun handleSaveProfileTool(args: JsonObject): JsonObject {
         val firstName = args.stringArg("first_name").trim().take(60)
@@ -767,15 +830,14 @@ class GeminiLiveSession(
         }
     }
 
-    private fun onFallbackAudioCaptured(pcm16k: ByteArray) {
+    private fun onFallbackAudioCaptured(pcm16k: ByteArray, isVoice: Boolean) {
         if (fallbackProcessingTurn.get() || paused.get()) return
 
-        val level = MediaAudioEngine.computeNormalizedRms(pcm16k)
         val now = System.currentTimeMillis()
         var completedUtterance: ByteArray? = null
 
         synchronized(fallbackLock) {
-            if (level >= FALLBACK_SPEECH_THRESHOLD) {
+            if (isVoice) {
                 if (!fallbackSpeechActive) {
                     fallbackSpeechActive = true
                     fallbackSpeechStartMs = now
@@ -791,7 +853,7 @@ class GeminiLiveSession(
                 val silentFor = now - fallbackLastSpeechMs
                 val totalDuration = now - fallbackSpeechStartMs
                 if (shouldFlushFallbackUtterance(
-                        isAboveSpeechThreshold = level >= FALLBACK_SPEECH_THRESHOLD,
+                        isAboveSpeechThreshold = isVoice,
                         silentDurationMs = silentFor,
                         totalDurationMs = totalDuration,
                         bufferedBytes = fallbackVadBuffer.size()
@@ -867,7 +929,7 @@ class GeminiLiveSession(
             .ifBlank { GeminiModelConfig.DEFAULT_FAST_MODEL }
         var url = GeminiEndpoints.generateContent(modelId)
         val systemPrompt = PromptBuilder.buildFallbackConversationPrompt(
-            context = currentContext,
+            context = contextWithShownDraft(),
             profile = currentProfile,
             memories = currentMemories
         )
@@ -886,7 +948,7 @@ class GeminiLiveSession(
 
             var responseJson = callRestWithBestTools(url, systemPrompt, contentsSnapshot)
             if (GeminiRestExpressClient.isKeyRefusal(responseJson.httpCode, responseJson.body)) {
-                emitEvent(VoiceUiEvent.SessionError(KEY_REFUSED_MESSAGE))
+                endWithError(KEY_REFUSED_MESSAGE)
                 return
             }
 
@@ -912,27 +974,27 @@ class GeminiLiveSession(
             }
 
             if (responseJson.networkError) {
-                emitEvent(
-                    VoiceUiEvent.SessionError(
-                        "Pas de connexion internet pour le moment. Réessaie dès que le réseau revient."
-                    )
-                )
+                endWithError("Pas de connexion internet pour le moment. Réessaie dès que le réseau revient.")
                 return
             }
             if (!responseJson.isSuccess) {
-                emitEvent(
-                    VoiceUiEvent.SessionError(
-                        if (responseJson.httpCode == 429) {
-                            "J'ai trop travaillé d'un coup. Attends une minute, puis réessaie."
-                        } else {
-                            "Je n'arrive pas à répondre pour le moment. Réessaie dans une minute."
-                        }
-                    )
+                endWithError(
+                    if (responseJson.httpCode == 429) {
+                        "J'ai trop travaillé d'un coup. Attends une minute, puis réessaie."
+                    } else {
+                        "Je n'arrive pas à répondre pour le moment. Réessaie dans une minute."
+                    }
                 )
                 return
             }
 
-            val parsed = parseFallbackRestCandidate(responseJson.body) ?: return
+            val parsed = parseFallbackRestCandidate(responseJson.body)
+                ?.takeIf { it.text.isNotBlank() || it.functionCalls.isNotEmpty() }
+            if (parsed == null) {
+                // Réponse vide : sans un mot, il croirait que l'app est bloquée.
+                emitEvent(VoiceUiEvent.TranscriptAssistant("Je n'ai pas bien compris. Tu peux répéter ?"))
+                return
+            }
             synchronized(fallbackLock) {
                 fallbackHistory.add(parsed.modelContent)
             }
@@ -967,7 +1029,7 @@ class GeminiLiveSession(
                 fallbackHistory.add(functionResponseContent)
             }
             // Le téléphone prend le relais (lecture ou collage) : rien à ajouter tant qu'il n'a pas parlé.
-            if (parsed.functionCalls.all { it.name in TOOLS_WITHOUT_REPLY }) return
+            if (toolResults.none(::needsSpokenReply)) return
         }
     }
 
@@ -1158,6 +1220,7 @@ class GeminiLiveSession(
     companion object {
         private const val MAX_RESUME_ATTEMPTS = 5
         private const val MIN_NANOS_BEFORE_ACCEPT = 1_500_000_000L
+        private const val STATUS_DOUBT_PENDING = "doubt_pending"
         private const val KEY_REFUSED_MESSAGE =
             "Ma clé ne marche plus, je ne peux pas t'aider pour le moment. Demande de l'aide pour la remettre."
         private val TOOLS_WITHOUT_REPLY =
@@ -1165,7 +1228,6 @@ class GeminiLiveSession(
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private val json = Json { ignoreUnknownKeys = true }
 
-        internal const val FALLBACK_SPEECH_THRESHOLD = 0.18f
         internal const val FALLBACK_SILENCE_STOP_MS = 1_400L
         internal const val FALLBACK_MAX_UTTERANCE_MS = 45_000L
         internal const val FALLBACK_MAX_AUDIO_BYTES = 16_000 * 2 * 46 // ~46 s @ 16kHz 16-bit mono

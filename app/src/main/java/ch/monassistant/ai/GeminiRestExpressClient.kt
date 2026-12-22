@@ -198,7 +198,7 @@ class GeminiRestExpressClient(
         profile: UserProfile,
         memories: List<MemoryEntry>
     ): DraftMessage {
-        val dateChecks = DateCoherence.check(draft.body)
+        val dateChecks = DateCoherence.check(listOfNotNull(draft.subject, draft.body).joinToString("\n"))
         if (!needsWebCheck(draft, profile, memories)) {
             return draft.copy(checks = DraftProofreading.mergeChecks(dateChecks, draft.checks))
         }
@@ -220,11 +220,7 @@ class GeminiRestExpressClient(
             )
         }
         val result = reviewed ?: draft.copy(
-            checks = draft.checks + DraftCheck(
-                label = "Noms et adresses",
-                status = DraftCheckStatus.NOT_CHECKED,
-                detail = "pas vérifiés sur internet"
-            )
+            checks = draft.checks + DraftProofreading.namesNotChecked
         )
         return result.copy(checks = DraftProofreading.mergeChecks(dateChecks, result.checks))
     }

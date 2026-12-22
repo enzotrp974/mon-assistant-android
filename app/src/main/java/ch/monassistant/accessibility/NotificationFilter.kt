@@ -95,6 +95,14 @@ object NotificationFilter {
         return false
     }
 
+    /** Même règle que pour les notifications, mais on garde le reste de la phrase. */
+    fun maskCodes(line: String, replacement: String): String {
+        val normalized = normalize(line)
+        val looksSecret = bareOtpBodyRegex.matches(normalized) ||
+            sensitiveKeywordPatterns.any { it.containsMatchIn(normalized) }
+        return if (looksSecret) otpCodeRegex.replace(line, replacement) else line
+    }
+
     private fun normalize(raw: String): String {
         val decomposed = Normalizer.normalize(raw, Normalizer.Form.NFD)
         return decomposed

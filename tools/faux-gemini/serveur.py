@@ -7,6 +7,8 @@
 Scénario : un brouillon avec un nom mal écrit et une date incohérente, une retouche à la voix, puis « c'est bon ».
 Pannes : curl 'localhost:8787/panne?refuse_reglages=1' (1007 au premier essai),
          'coupe_apres_brouillon=1' (coupure pendant la lecture), 'relecture=lente|echec', 'direct=0' (secours REST),
+         'accord_malgre_doute=1' (« c'est bon » alors qu'une date est fausse : l'app doit faire reposer la question),
+         'annule=1' (Gemini retire son brouillon pendant la vérification), 'secours=429' (secours REST refusé),
          'accord_trop_tot=1' (« c'est bon » pendant la vérification de la retouche : l'app doit refuser).
 Journal de ce que l'app envoie : curl localhost:8787/journal
 """
@@ -122,6 +124,15 @@ class Conversation:
             self.say("D'accord, attends, je te fais ça.")
             time.sleep(1.2)
             self.call("propose_draft", {"body": DRAFT, "language": "fr"})
+            if FAULTS.pop("annule", None):
+                time.sleep(0.5)
+                self.send({"toolCallCancellation": {"ids": [f"c{self.calls}"]}})
+                self.waiting_tool = False
+                self.step = "demande"
+        elif self.step == "retouche" and FAULTS.pop("accord_malgre_doute", None):
+            self.heard("C'est bon")
+            time.sleep(0.6)
+            self.call("finish_draft", {})
         elif self.step == "retouche":
             self.step = "accord"
             self.heard("Non, mets jeudi 14 à 10 heures")
@@ -179,6 +190,11 @@ class Conversation:
                 answer = message["toolResponse"]["functionResponses"][0]
                 log("outil_repondu", nom=answer["name"], reponse=answer["response"])
                 self.waiting_tool = False
+                if answer["response"].get("status") == "doubt_pending":
+                    self.say("Le 14, c'est un jeudi. Tu veux mardi 12 ou jeudi 14 ?")
+                    self.send({"serverContent": {"turnComplete": True}})
+                    self.step = "retouche"
+                    self.listening_since = None
                 if answer["response"].get("status") == "too_early":
                     FAULTS.pop("accord_trop_tot", None)
                     self.step = "accord"
@@ -252,6 +268,8 @@ class Handler(BaseHTTPRequestHandler):
                                            "groundingChunks": [{"web": {"uri": "https://exemple.ch", "title": "x"}}]}}
         elif any("propose_draft" in json.dumps(tool) for tool in body.get("tools", [])):
             log("secours_rest", tours=len(contents), outils=list(body.get("toolConfig", {})))
+            if FAULTS.get("secours") == "429":
+                return self.reply({"error": {"message": "quota"}}, 429)
             if FAULTS.get("refuse_melange") and body.get("toolConfig"):
                 return self.reply({"error": {"message": "Unknown name includeServerSideToolInvocations"}}, 400)
             parts = [{"functionCall": {"name": "propose_draft", "args": {"body": DRAFT, "language": "fr"}}}]

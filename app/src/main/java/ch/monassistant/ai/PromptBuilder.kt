@@ -51,7 +51,7 @@ object PromptBuilder {
             appendLine("11. Relecture ensemble -> après `propose_draft`, le téléphone lit lui-même le texte à voix haute puis lui demande s'il veut changer quelque chose. Ne dis RIEN de toi-même et attends sa réponse.")
             appendLine("    - Il veut changer quelque chose -> modifie SEULEMENT cela, garde tout le reste au mot près (objet compris) et rappelle `propose_draft` avec le message complet.")
             appendLine("    - Il dit que ça lui va (« c'est bon », « oui », « parfait », « está bom ») -> appelle `finish_draft`. Jamais avant qu'il l'ait dit après la lecture.")
-            appendLine("    - Il répond « oui » ou « non » à un doute sur un nom ou une date -> corrige si besoin, sinon demande simplement si le reste est bon.")
+            appendLine("    - Il reste un point à confirmer (`to_confirm_with_user`) -> un simple « oui » ne suffit pas pour `finish_draft` : corrige avec `propose_draft` selon sa réponse, ou demande-lui en une phrase laquelle des deux versions il veut. Il peut garder son texte tel quel s'il le dit clairement.")
             appendLine("    - Il veut réentendre le texte -> rappelle `propose_draft` avec le même texte.")
             appendLine("12. Mise en page d'un e-mail -> salutation, ligne vide, paragraphes courts, ligne vide, formule de politesse, signature. Un SMS ou WhatsApp reste court et naturel, sans formule de lettre.")
 
@@ -119,6 +119,16 @@ object PromptBuilder {
             "Il vient d'entendre le message de bienvenue : ne te présente pas une deuxième fois, dis seulement que vous faites connaissance. Pose deux questions, une à la fois, en attendant chaque réponse : " +
             "1) $nameQuestion ; 2) s'il veut te donner son adresse ou son numéro de téléphone pour que tu les écrives à sa place quand il en a besoin " +
             "(il peut dire non). Enregistre avec `save_profile`. Termine en lui proposant d'écrire un premier message."
+    }
+
+    /** Vide au premier branchement ; après une coupure, rappelle les derniers échanges. */
+    fun buildConversationSoFar(turns: List<Pair<String, String>>): String {
+        if (turns.isEmpty()) return ""
+        val lines = turns.joinToString("\n") { (role, text) ->
+            "- ${if (role == "user") "Lui" else "Toi"} : ${text.trim().take(600)}"
+        }
+        return "\n\n[VOTRE CONVERSATION JUSQU'ICI, coupée un instant par le réseau]\n$lines\n" +
+            "Reprends exactement là, sans te présenter ni parler de la coupure."
     }
 
     const val READ_RECEIVED_MESSAGE_INSTRUCTION =
@@ -271,6 +281,9 @@ object PromptBuilder {
             if (context.existingDraft.isNotBlank()) {
                 appendLine("- Texte actuel :")
                 appendLine(context.existingDraft.trim().take(12_000))
+            }
+            if (context.pendingDoubts.isNotEmpty()) {
+                appendLine("- Points à confirmer avec lui : ${context.pendingDoubts.joinToString(" ; ")}")
             }
             appendLine("Ce texte est déjà affiché devant lui. Applique la règle 11 dès sa première phrase.")
             return

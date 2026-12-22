@@ -46,7 +46,7 @@ internal object ReviewSpeech {
                     if (doubts.isEmpty()) {
                         "Tu veux changer quelque chose, ou c'est bon comme ça ?"
                     } else {
-                        "Dis-moi ce que je mets, ou dis « c'est bon »."
+                        "Qu'est-ce que je mets ?"
                     }
                 )
             }

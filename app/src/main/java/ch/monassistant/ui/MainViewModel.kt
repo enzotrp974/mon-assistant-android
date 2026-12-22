@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import ch.monassistant.BuildConfig
 import ch.monassistant.ai.PromptBuilder
+import ch.monassistant.audio.VoiceActivity
 import ch.monassistant.core.contracts.AutoLearner
 import ch.monassistant.core.contracts.ExpressAssistantClient
 import ch.monassistant.core.contracts.GeminiKeyValidator
@@ -252,10 +253,16 @@ class MainViewModel(
             }
         }
 
+        val target = if (mode == LaunchIntents.MODE_LIVE_CONTEXT) pinnedTarget else null
+        if (mode == LaunchIntents.MODE_LIVE_CONTEXT && !isSameConversation(_uiState.value.pinnedTarget, target)) {
+            // Le mail d'avant ne doit pas pouvoir se coller dans cette conversation ; il reste dans l'historique.
+            startNewMessage()
+        }
+
         _uiState.update {
             it.copy(
                 activeContext = snapshot,
-                pinnedTarget = if (mode == LaunchIntents.MODE_LIVE_CONTEXT) pinnedTarget else null,
+                pinnedTarget = target,
                 isContextDismissed = false,
                 insertionFeedback = null,
                 shouldFinishToTargetApp = false
@@ -271,6 +278,12 @@ class MainViewModel(
             }
         }
     }
+
+    private fun isSameConversation(previous: PinnedInsertionTarget?, next: PinnedInsertionTarget?): Boolean =
+        previous != null && next != null && next.windowFingerprint.isNotBlank() &&
+            previous.packageName == next.packageName &&
+            previous.fieldViewId == next.fieldViewId &&
+            previous.windowFingerprint == next.windowFingerprint
 
     private fun pickBestContextSnapshot(): ScreenContextSnapshot {
         val providerSnap = screenProviderResolver().currentSnapshot()
@@ -447,6 +460,7 @@ class MainViewModel(
         val isTalking = activeLiveSession != null &&
             _uiState.value.sessionState !in setOf(VoiceSessionState.IDLE, VoiceSessionState.ERROR)
         if (!isTalking) startVoiceSession()
+        if (_uiState.value.sessionState == VoiceSessionState.PAUSED) activeLiveSession?.setPaused(false)
         activeLiveSession?.sendInstruction(PromptBuilder.READ_RECEIVED_MESSAGE_INSTRUCTION)
     }
 
@@ -522,7 +536,8 @@ class MainViewModel(
             baseContext.copy(
                 existingDraft = reviewedDraft.body,
                 existingSubject = reviewedDraft.subject.orEmpty(),
-                isReviewingDraft = true
+                isReviewingDraft = true,
+                pendingDoubts = reviewedDraft.doubts
             )
         } else {
             baseContext
@@ -553,6 +568,7 @@ class MainViewModel(
             )
         }
 
+        val voiceActivity = VoiceActivity()
         sessionCollectionJob = viewModelScope.launch {
             launch {
                 session.stateFlow.collect { voiceState ->
@@ -562,7 +578,7 @@ class MainViewModel(
             launch {
                 session.audioLevelFlow.collect { level ->
                     _uiState.update { it.copy(audioLevel = level.coerceIn(0f, 1f)) }
-                    if (level >= VOICE_ACTIVITY_LEVEL) restartListeningTimer()
+                    if (voiceActivity.isVoice(level)) restartListeningTimer()
                 }
             }
             launch {
@@ -603,6 +619,7 @@ class MainViewModel(
                 _uiState.update {
                     it.copy(
                         lastUserTranscript = event.text,
+                        lastAssistantMessage = if (it.reviewPhase == ReviewPhase.LISTENING) "" else it.lastAssistantMessage,
                         webVerificationQuery = null
                     )
                 }
@@ -640,6 +657,10 @@ class MainViewModel(
                 _uiState.update { it.copy(isProofreading = true) }
             }
 
+            VoiceUiEvent.ProofreadingCancelled -> {
+                _uiState.update { it.copy(isProofreading = false) }
+            }
+
             VoiceUiEvent.DraftAccepted -> {
                 // Lancé à part : fermer la conversation annule la collecte en cours.
                 viewModelScope.launch { onDraftAcceptedByVoice() }
@@ -658,6 +679,9 @@ class MainViewModel(
                 val phase = _uiState.value.reviewPhase
                 // Coupure pendant la lecture : il n'a rien à savoir, une nouvelle connexion s'ouvrira après.
                 if (phase in SPEAKING_PHASES) return
+                stopActiveSessionOnly()
+                resumeMicAfterFallbackTts = false
+                reviewTimerJob?.cancel()
                 _uiState.update {
                     it.copy(
                         sessionState = VoiceSessionState.ERROR,
@@ -763,7 +787,7 @@ class MainViewModel(
             openVoiceSession(reviewedDraft = _uiState.value.currentDraft)
             return
         }
-        _uiState.update { it.copy(reviewPhase = ReviewPhase.LISTENING) }
+        _uiState.update { it.copy(reviewPhase = ReviewPhase.LISTENING, lastAssistantMessage = "") }
         session.setPaused(false)
         restartListeningTimer()
     }
@@ -1334,7 +1358,6 @@ class MainViewModel(
     companion object {
         private const val REVIEW_SILENCE_TIMEOUT_MS = 14_000L
         private const val SILENT_VOICE_TIMEOUT_MS = 6_000L
-        private const val VOICE_ACTIVITY_LEVEL = 0.18f
         private val SPEAKING_PHASES = setOf(ReviewPhase.READING, ReviewPhase.ASKING, ReviewPhase.PASTING)
         private val BUSY_STATES =
             setOf(VoiceSessionState.CONNECTING, VoiceSessionState.THINKING, VoiceSessionState.SPEAKING)

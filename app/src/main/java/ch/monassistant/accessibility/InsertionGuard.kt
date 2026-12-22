@@ -32,6 +32,12 @@ object InsertionGuard {
         "to"
     )
 
+    /** « en ligne », « vu à 14:23 », « 3 » : change tout seul pendant qu'il parle, sans changer de conversation. */
+    private val volatileLabel = Regex(
+        "(?iu)^(en ligne|online|em linha|vue? |last seen|visto|en train d|écrit|typing|a escrever|enregistre|recording|a gravar).*" +
+            "|.*\\b\\d{1,2}[:h]\\d{2}\\b.*|^[\\d+]{1,3}$"
+    )
+
     /**
      * Computes a stable conversation/screen fingerprint from non-editable header texts,
      * deliberately excluding editable fields (Search, Subject, Body) and generic nav buttons
@@ -46,7 +52,7 @@ object InsertionGuard {
             val candidate = node.text.trim().ifBlank { node.contentDescription.trim() }
             if (candidate.length !in 2..64) continue
             val lower = candidate.lowercase()
-            if (lower in genericNavLabels) continue
+            if (lower in genericNavLabels || volatileLabel.matches(candidate)) continue
             headerLines.add(candidate)
             if (headerLines.size >= 3) break
         }

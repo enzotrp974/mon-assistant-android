@@ -28,6 +28,7 @@ class DraftProofreadingTest {
         assertTrue(needs("Je serai à la rue de Carouge à 9h."))
         assertTrue(needs("J'ai parlé avec Jean Dupraz ce matin."))
         assertFalse(needs("Bonjour Madame,\nje passe mardi matin.\nMerci,\nCarlos"))
+        assertTrue(needs("Je passerai demain matin à Troinex."))
         assertFalse(needs("Salut, dis à Paulo que j'arrive en retard."))
         val known = listOf(MemoryEntry("1", MemoryCategory.BUILDING, "Immeuble Henry-Moussard", "Genève"))
         assertFalse(needs("Bonjour, je passe à l'immeuble Henry-Moussard demain.", known))
@@ -39,7 +40,9 @@ class DraftProofreadingTest {
         val ok = """{"texte":"rue de Caruge","statut":"ok"}"""
         val fix = """{"texte":"rue de Caruge","statut":"corrige","correction":"rue de Carouge"}"""
 
-        assertTrue(DraftProofreading.applyReview(source, review(ok), false)!!.checks.isEmpty())
+        // « Trouvé » sans recherche réelle : on le lui dit, on ne le cache pas.
+        val claimed = DraftProofreading.applyReview(source, review(ok), false)!!
+        assertEquals(DraftCheckStatus.NOT_CHECKED, claimed.checks.single().status)
         val unproven = DraftProofreading.applyReview(source, review(fix), false)!!
         assertEquals(source.body, unproven.body)
         assertEquals(DraftCheckStatus.TO_CONFIRM, unproven.checks.single().status)
@@ -57,6 +60,16 @@ class DraftProofreadingTest {
         assertEquals(source.body, result.body)
         assertEquals(DraftCheckStatus.TO_CONFIRM, result.checks.single().status)
         assertFalse(DraftProofreading.isSafeSpellingFix("Moussard", "Régie Naef"))
+    }
+
+    @Test
+    fun `a fix never turns one town into another nor touches the inside of a word`() {
+        assertFalse(DraftProofreading.isSafeSpellingFix("Nyon", "Lyon"))
+        assertFalse(DraftProofreading.isSafeSpellingFix("Vernier", "Veyrier"))
+        assertTrue(DraftProofreading.isSafeSpellingFix("Henri Moussart", "Henry-Moussard"))
+        val source = draft("Valérie passe au Vall.")
+        val fix = """{"texte":"Val","statut":"corrige","correction":"Vals"}"""
+        assertEquals(source.body, DraftProofreading.applyReview(source, review(fix), true)!!.body)
     }
 
     @Test
@@ -78,6 +91,10 @@ class DraftProofreadingTest {
         assertTrue(DateCoherence.check("Passo terça-feira, 14 de janeiro.", today).single().detail.contains("quinta"))
         assertEquals("cette date n'existe pas", DateCoherence.check("mardi 31 novembre", today).single().detail)
         assertTrue(DateCoherence.check("Je passe mardi à 14h.", today).isEmpty())
+        // Sans mois : aucun 27 proche n'est un mardi, mais le 29 décembre en est un.
+        assertEquals("le prochain 27 est un dimanche", DateCoherence.check("Je passe mardi 27 à 9h.", today).single().detail)
+        assertTrue(DateCoherence.check("Je passe mardi 29 à 9h.", today).isEmpty())
+        assertTrue(DateCoherence.check("Je passe mardi 14h30, mardi 14 personnes, mardi 14.01.", today).isEmpty())
     }
 
     @Test
@@ -107,6 +124,13 @@ class DraftProofreadingTest {
         assertTrue(live.contains("Nous sommes le"))
         assertTrue(live.contains("finish_draft"))
         assertTrue(live.contains("déjà affiché devant lui"))
+    }
+
+    @Test
+    fun `a new connection after a cut knows what was said`() {
+        assertEquals("", PromptBuilder.buildConversationSoFar(emptyList()))
+        val recap = PromptBuilder.buildConversationSoFar(listOf("user" to "Dis-lui que je passe jeudi", "model" to "À quelle heure ?"))
+        assertTrue(recap.contains("- Lui : Dis-lui que je passe jeudi\n- Toi : À quelle heure ?"))
     }
 
     @Test

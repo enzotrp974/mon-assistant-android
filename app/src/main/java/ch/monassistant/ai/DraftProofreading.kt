@@ -26,7 +26,7 @@ internal object DraftProofreading {
 
     const val MAX_CHECKS = 4
     private const val MAX_FRAGMENT_LENGTH = 90
-    private const val MAX_EDIT_RATIO = 0.5
+    private const val MAX_EDIT_RATIO = 0.25
 
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
 
@@ -35,6 +35,11 @@ internal object DraftProofreading {
             "résidence|régie|entreprise|société|sàrl|gmbh|hôpital|clinique|école|restaurant|hôtel|rua|avenida|prédio)(?=\\s|$)"
     )
     private val properNoun = Regex("\\p{Lu}[\\p{L}]+(?:[-'’]\\p{L}+)*")
+    /** « Je passe à Troinex » se vérifie ; « dis à Paulo » non. */
+    private val goingSomewhere = Regex(
+        "(?iu)\\b(passe|passer|passerai|vais|aller|irai|suis|serai|viens|venir|viendrai|arrive|arriverai|habite|travaille|" +
+            "chantier|rendez-vous|livrer|vou|estou|passo|moro|trabalho)\\b[^.!?\\n]{0,30}?\\s(à|vers|em|no|na)\\s+$"
+    )
     private val greetings = setOf(
         "bonjour", "bonsoir", "salut", "coucou", "cher", "chere", "chers", "cheres", "hello", "merci",
         "ola", "bom", "boa", "caro", "cara", "obrigado", "monsieur", "madame", "mme", "m", "mr", "senhor", "senhora"
@@ -59,7 +64,8 @@ internal object DraftProofreading {
         if (unknownNames.isEmpty()) return false
         // Un simple prénom d'interlocuteur (« Dis à Paulo… ») ne se vérifie pas sur internet.
         return placeCues.containsMatchIn(text) || unknownNames.any { '-' in it } ||
-            unknownNames.zipWithNext().any { (first, second) -> "$first $second" in text }
+            unknownNames.zipWithNext().any { (first, second) -> "$first $second" in text } ||
+            unknownNames.any { name -> goingSomewhere.containsMatchIn(text.substringBefore(name)) }
     }
 
     private fun unknownProperNouns(text: String, known: Set<String>): List<String> {
@@ -97,6 +103,7 @@ internal object DraftProofreading {
         var subject = draft.subject
         var body = draft.body
         val checks = mutableListOf<DraftCheck>()
+        var hasUnprovenClaim = false
 
         for (element in facts) {
             val fact = element as? JsonObject ?: continue
@@ -107,15 +114,19 @@ internal object DraftProofreading {
             when (fact.string("statut").lowercase()) {
                 "ok" -> if (hasSearchEvidence) {
                     checks += DraftCheck(text, DraftCheckStatus.VERIFIED, detail)
+                } else {
+                    hasUnprovenClaim = true
                 }
 
                 "corrige", "corrigé" -> {
                     val replacement = fact.string("correction")
+                    val wholeWords = wholeWords(text)
                     when {
                         replacement.isBlank() || replacement == text -> Unit
-                        hasSearchEvidence && isSafeSpellingFix(text, replacement) -> {
-                            body = body.replace(text, replacement)
-                            subject = subject?.replace(text, replacement)
+                        hasSearchEvidence && isSafeSpellingFix(text, replacement) &&
+                            (wholeWords.containsMatchIn(body) || wholeWords.containsMatchIn(subject.orEmpty())) -> {
+                            body = wholeWords.replace(body) { replacement }
+                            subject = subject?.let { wholeWords.replace(it) { replacement } }
                             checks += DraftCheck(replacement, DraftCheckStatus.CORRECTED, detail)
                         }
                         else -> checks += DraftCheck(
@@ -130,8 +141,19 @@ internal object DraftProofreading {
             }
         }
 
+        if (hasUnprovenClaim) checks += namesNotChecked
         return draft.copy(subject = subject, body = body, checks = mergeChecks(checks, draft.checks))
     }
+
+    val namesNotChecked = DraftCheck(
+        label = "Noms et adresses",
+        status = DraftCheckStatus.NOT_CHECKED,
+        detail = "pas vérifiés sur internet"
+    )
+
+    /** « Val » ne doit pas toucher « Valérie ». */
+    private fun wholeWords(text: String) =
+        Regex("(?<![\\p{L}\\p{Nd}])${Regex.escape(text)}(?![\\p{L}\\p{Nd}])")
 
     /** Les doutes d'abord, puis les corrections : c'est ce qu'il doit entendre. */
     fun mergeChecks(vararg groups: List<DraftCheck>): List<DraftCheck> {
@@ -147,12 +169,16 @@ internal object DraftProofreading {
             .take(MAX_CHECKS)
     }
 
-    /** Une correction automatique reste une retouche d'orthographe : mêmes chiffres, texte proche. */
+    /**
+     * Une correction automatique reste une retouche d'orthographe : mêmes chiffres, même première lettre,
+     * texte très proche. « Nyon » et « Lyon » sont deux villes : là, on lui demande.
+     */
     fun isSafeSpellingFix(from: String, to: String): Boolean {
         if (from.length < 3 || to.length > MAX_FRAGMENT_LENGTH || '\n' in to) return false
         if (from.filter(Char::isDigit) != to.filter(Char::isDigit)) return false
         val a = normalize(from)
         val b = normalize(to)
+        if (a.firstOrNull() != b.firstOrNull()) return false
         return levenshtein(a, b) <= maxOf(a.length, b.length) * MAX_EDIT_RATIO
     }
 
@@ -202,7 +228,39 @@ internal object DateCoherence {
             "(${(frenchMonths + portugueseMonths).joinToString("|")})(?:\\s+(?:de\\s+)?(\\d{4}))?"
     )
 
-    fun check(text: String, today: LocalDate = LocalDate.now()): List<DraftCheck> {
+    /** « mardi 14 » sans mois, seulement quand la suite montre que 14 est bien un jour (pas « 14h »). */
+    private val dayOnlyPattern = Regex(
+        "(?iu)(${(frenchDays + portugueseDays).joinToString("|")})\\s+(?:le\\s+|dia\\s+)?(\\d{1,2})" +
+            "(?=\\s*(?:$|[,;!?)\\n]|\\.(?!\\d))|\\s+(?:à|au|vers|pour|après|avant|dès|matin|midi|soir|prochain|et|ou|si|" +
+            "dans|chez|entre|às|ao|de manhã|à tarde)(?!\\p{L}))"
+    )
+
+    fun check(text: String, today: LocalDate = LocalDate.now()): List<DraftCheck> =
+        checkFullDates(text, today) + checkDaysWithoutMonth(text, today)
+
+    private fun checkDaysWithoutMonth(text: String, today: LocalDate): List<DraftCheck> {
+        return dayOnlyPattern.findAll(text).mapNotNull { match ->
+            val (dayName, dayNumber) = match.destructured
+            val written = indexIn(frenchDays, portugueseDays, dayName)
+            // Le mois n'est pas écrit : un seul mois proche qui colle suffit.
+            val nearby = (-1L..2L).mapNotNull { offset ->
+                val month = today.plusMonths(offset)
+                runCatching { month.withDayOfMonth(dayNumber.toInt()) }.getOrNull()
+            }
+            if (nearby.any { it.dayOfWeek.value - 1 == written }) return@mapNotNull null
+            val next = nearby.firstOrNull { !it.isBefore(today) }
+            val isPortuguese = portugueseDays.any { it.equals(dayName, ignoreCase = true) }
+            val detail = when {
+                next == null && isPortuguese -> "esta data não existe"
+                next == null -> "cette date n'existe pas"
+                isPortuguese -> "o próximo dia $dayNumber é ${portugueseDays[next.dayOfWeek.value - 1]}"
+                else -> "le prochain $dayNumber est un ${frenchDays[next.dayOfWeek.value - 1]}"
+            }
+            DraftCheck(match.value, DraftCheckStatus.TO_CONFIRM, detail)
+        }.toList()
+    }
+
+    private fun checkFullDates(text: String, today: LocalDate): List<DraftCheck> {
         return datePattern.findAll(text).mapNotNull { match ->
             val (dayName, dayNumber, monthName, year) = match.destructured
             val isPortuguese = portugueseDays.any { it.equals(dayName, ignoreCase = true) }

@@ -285,10 +285,11 @@ object ScreenContextClassifier {
 
         for (node in nodes) {
             if (node.isPassword) continue
-            val raw = node.effectiveText.trim().ifEmpty {
+            val shown = node.effectiveText.trim().ifEmpty {
                 val desc = node.contentDescription.trim()
                 if (desc.length >= 2) desc else ""
             }
+            val raw = SecretMasking.mask(shown)
             if (raw.isEmpty() || raw == lastLine) continue
 
             val separatorLen = if (lines.isEmpty()) 0 else 1
