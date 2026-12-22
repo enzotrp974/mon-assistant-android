@@ -420,12 +420,22 @@ class AssistantAccessibilityService : AccessibilityService(), ScreenContextProvi
         if (imeTopPx != null) {
             MonAssistantRuntime.updateImeTopPx(imeTopPx)
         }
+        val keyboardJustOpened = imeVisible && !_keyboardVisibleFlow.value
         if (_keyboardVisibleFlow.value != imeVisible) {
             _keyboardVisibleFlow.value = imeVisible
         }
         MonAssistantRuntime.updateKeyboardVisibility(imeVisible)
         if (imeTopPx != null && !overlayStartAttempted) {
             ensureOverlayServiceRunning()
+        }
+
+        // La bulle se dessine d'abord : interroger l'autre app pendant que son clavier s'anime la retardait d'une demi-seconde.
+        if (keyboardJustOpened && !forceExtract) {
+            serviceScope.launch {
+                delay(BUBBLE_FIRST_DELAY_MS)
+                processScreenUpdate(eventPackage = null, isStateTransition = false, forceExtract = false)
+            }
+            return
         }
 
         val activePkg = resolveActivePackageName(eventPackage, currentWindows) ?: return
@@ -774,6 +784,7 @@ class AssistantAccessibilityService : AccessibilityService(), ScreenContextProvi
     }
 
     companion object {
+        private const val BUBBLE_FIRST_DELAY_MS = 120L
         private const val MIN_EXTRACTION_INTERVAL_MS = 600L
         private const val NATURAL_RESURFACE_TIMEOUT_MS = 1_200L
         private const val TARGET_SWITCH_TIMEOUT_MS = 1_500L

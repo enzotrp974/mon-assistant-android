@@ -693,6 +693,12 @@ class MainViewModel(
                         isFeedbackWarning = phase == ReviewPhase.LISTENING || it.isFeedbackWarning
                     )
                 }
+                // Il lit mal : un message d'erreur seulement écrit ne lui dirait rien.
+                if (_uiState.value.isSoundEnabled) {
+                    karaokeReader?.speak(
+                        event.message, DraftLanguage.FRENCH, _uiState.value.profile.preferredSpeechRate
+                    )
+                }
             }
 
             is VoiceUiEvent.DraftProposed -> {
