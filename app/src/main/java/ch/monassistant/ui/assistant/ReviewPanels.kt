@@ -36,7 +36,7 @@ import ch.monassistant.ui.theme.MonAssistantColors
 
 /** Sous le message, pendant la question puis micro ouvert : ce qu'il peut dire, puis ce que l'assistant a compris. */
 @Composable
-internal fun ReviewListeningPanel(state: MainUiState, modifier: Modifier = Modifier) {
+internal fun ReviewListeningPanel(state: MainUiState, modifier: Modifier = Modifier, isCompact: Boolean = false) {
     val isAsking = state.reviewPhase == ReviewPhase.ASKING
     val doubt = state.currentDraft?.checks?.firstOrNull { it.status == DraftCheckStatus.TO_CONFIRM }
         ?.let { check -> "À vérifier : ${check.detail.ifBlank { check.label }}" }
@@ -72,7 +72,12 @@ internal fun ReviewListeningPanel(state: MainUiState, modifier: Modifier = Modif
             horizontalArrangement = Arrangement.spacedBy(12.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            VoiceOrb(sessionState = state.sessionState, audioLevel = state.audioLevel, coreSize = 52.dp)
+            // Pendant sa question, le micro n'est coupé que le temps de parler : ce n'est pas une pause.
+            VoiceOrb(
+                sessionState = if (isAsking) VoiceSessionState.SPEAKING else state.sessionState,
+                audioLevel = state.audioLevel,
+                coreSize = if (isCompact) 36.dp else 52.dp
+            )
             Column(modifier = Modifier.weight(1f)) {
                 Text(text = headline, fontSize = 22.sp, lineHeight = 28.sp, fontWeight = FontWeight.Bold)
                 if (detail != null) {

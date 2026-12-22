@@ -191,7 +191,9 @@ fun AssistantMainScreen(
                 action = { HistoryButton(onClick = onOpenRecentDrafts) }
             )
 
-            if (!state.isContextDismissed && state.activeContext.hasTargetField) {
+            if (state.assistantMode == AssistantScreenMode.DRAFT_REVIEW && state.currentDraft != null) {
+                // Devant son message, toute la place va au texte : le bouton « Coller » dit déjà où il ira.
+            } else if (!state.isContextDismissed && state.activeContext.hasTargetField) {
                 AmbientContextChip(
                     contextSnapshot = state.activeContext,
                     onDismiss = onDismissContext
@@ -320,6 +322,9 @@ private fun ConversationContent(
     val isWelcome = state.sessionState == VoiceSessionState.IDLE && !hasMessages &&
         state.sessionErrorMessage == null
 
+    // Pendant la vérification, le micro se coupe tout seul : ce n'est pas une pause, il n'a rien à reprendre.
+    val orbState = if (state.isProofreading) VoiceSessionState.THINKING else state.sessionState
+
     Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         BoxWithConstraints(modifier = Modifier.weight(1f)) {
             val viewportHeight = maxHeight
@@ -340,10 +345,14 @@ private fun ConversationContent(
                 }
             ) {
                 VoiceOrb(
-                    sessionState = state.sessionState,
+                    sessionState = orbState,
                     audioLevel = state.audioLevel,
                     coreSize = orbSize,
-                    onClick = if (isStopped) onStart else onTogglePause
+                    onClick = when {
+                        isStopped -> onStart
+                        state.isProofreading -> null
+                        else -> onTogglePause
+                    }
                 )
 
                 Column(
@@ -432,13 +441,15 @@ private fun ConversationContent(
         } else {
             val isPaused = state.sessionState == VoiceSessionState.PAUSED
             AdaptiveButtonRow {
-                AssistantButton(
-                    text = if (isPaused) "Reprendre" else "Pause",
-                    onClick = onTogglePause,
-                    role = if (isPaused) AssistantButtonRole.PRIMARY else AssistantButtonRole.STOP,
-                    icon = if (isPaused) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
-                    minHeight = 66.dp
-                )
+                if (!state.isProofreading) {
+                    AssistantButton(
+                        text = if (isPaused) "Reprendre" else "Pause",
+                        onClick = onTogglePause,
+                        role = if (isPaused) AssistantButtonRole.PRIMARY else AssistantButtonRole.STOP,
+                        icon = if (isPaused) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
+                        minHeight = 66.dp
+                    )
+                }
                 AssistantButton(
                     text = "Arrêter",
                     onClick = onStop,
@@ -655,6 +666,15 @@ private fun DraftReviewContent(
             modifier = Modifier.fillMaxWidth()
         )
     }
+    val replayButton: @Composable () -> Unit = {
+        AssistantButton(
+            text = "Réécouter",
+            onClick = onToggleKaraoke,
+            role = AssistantButtonRole.SOFT,
+            icon = Icons.AutoMirrored.Rounded.VolumeUp,
+            modifier = Modifier.fillMaxWidth()
+        )
+    }
     val shareButton: @Composable () -> Unit = {
         AssistantButton(
             text = "Partager",
@@ -671,45 +691,51 @@ private fun DraftReviewContent(
         val isTight = maxHeight / LocalDensity.current.fontScale < 560.dp
 
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Text(
-                    text = when {
-                        isReading -> "Je lis · ${draft.language.displayName}"
-                        state.reviewPhase == ReviewPhase.PASTING -> "Parfait !"
-                        else -> "Message prêt · ${draft.language.displayName}"
-                    },
-                    fontSize = 16.sp,
-                    lineHeight = 22.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = if (isReading) MonAssistantColors.EmeraldInk else MonAssistantColors.InkMuted
-                )
-                Surface(
-                    onClick = onNewMessage,
-                    color = MonAssistantColors.CrispWhite,
-                    contentColor = MonAssistantColors.EmeraldInk,
-                    shape = RoundedCornerShape(999.dp),
-                    border = BorderStroke(1.2.dp, MonAssistantColors.WarmBorder)
+            if (!isTight || !isGuided) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    Text(
+                        text = when {
+                            isReading -> "Je lis · ${draft.language.displayName}"
+                            state.reviewPhase == ReviewPhase.PASTING -> "Parfait !"
+                            isTight -> "Message prêt"
+                            else -> "Message prêt · ${draft.language.displayName}"
+                        },
+                        fontSize = 16.sp,
+                        lineHeight = 22.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (isReading) MonAssistantColors.EmeraldInk else MonAssistantColors.InkMuted,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Surface(
+                        onClick = onNewMessage,
+                        color = MonAssistantColors.CrispWhite,
+                        contentColor = MonAssistantColors.EmeraldInk,
+                        shape = RoundedCornerShape(999.dp),
+                        border = BorderStroke(1.2.dp, MonAssistantColors.WarmBorder)
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Add,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Text(
-                            text = "Nouveau",
-                            fontSize = 15.sp,
-                            lineHeight = 20.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Add,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = "Nouveau",
+                                fontSize = 15.sp,
+                                lineHeight = 20.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
                     }
                 }
             }
@@ -734,6 +760,7 @@ private fun DraftReviewContent(
                         modifier = Modifier.padding(horizontal = 2.dp, vertical = 2.dp)
                     )
                     DraftChecksCard(draft.checks.filterNot { it.status == DraftCheckStatus.TO_CONFIRM })
+                    if (isTight && isListening) replayButton()
                     if (isTight && !isGuided) {
                         QuickRewriteChipsRow(
                             language = draft.language,
@@ -766,7 +793,9 @@ private fun DraftReviewContent(
             }
 
             if (isGuided) {
-                if (isListening || state.reviewPhase == ReviewPhase.ASKING) ReviewListeningPanel(state)
+                if (isListening || state.reviewPhase == ReviewPhase.ASKING) {
+                    ReviewListeningPanel(state, isCompact = isTight)
+                }
                 AssistantButton(
                     text = if (canInsert) "C'est bon · Coller" else "C'est bon · Copier",
                     onClick = if (canInsert) onInsertDraft else onCopyBody,
@@ -784,13 +813,7 @@ private fun DraftReviewContent(
                         modifier = Modifier.fillMaxWidth()
                     )
                     if (isListening) {
-                        AssistantButton(
-                            text = "Réécouter",
-                            onClick = onToggleKaraoke,
-                            role = AssistantButtonRole.SOFT,
-                            icon = Icons.AutoMirrored.Rounded.VolumeUp,
-                            modifier = Modifier.fillMaxWidth()
-                        )
+                        if (!isTight) replayButton()
                     } else {
                         AssistantButton(
                             text = "Modifier",

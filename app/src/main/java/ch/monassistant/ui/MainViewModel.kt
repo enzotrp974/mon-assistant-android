@@ -140,6 +140,9 @@ class MainViewModel(
     private var draftOriginContext: ScreenContextSnapshot? = null
     private var pendingAutoStart: Boolean = false
     private var resumeMicAfterFallbackTts: Boolean = false
+
+    /** Ses derniers mots, gardés même effacés de l'écran : ils disent dans quelle langue lui parler. */
+    private var lastSpokenWords = ""
     private var wasKaraokeSpeaking: Boolean = false
     private val sessionEditHints = mutableListOf<String>()
 
@@ -616,6 +619,7 @@ class MainViewModel(
         when (event) {
             is VoiceUiEvent.TranscriptUser -> {
                 restartListeningTimer()
+                if (event.text.isNotBlank()) lastSpokenWords = event.text
                 _uiState.update {
                     it.copy(
                         lastUserTranscript = event.text,
@@ -793,7 +797,10 @@ class MainViewModel(
             openVoiceSession(reviewedDraft = _uiState.value.currentDraft)
             return
         }
-        _uiState.update { it.copy(reviewPhase = ReviewPhase.LISTENING, lastAssistantMessage = "") }
+        // Sa phrase d'avant disparaît aussi : à sa place reste écrit ce qu'il doit confirmer.
+        _uiState.update {
+            it.copy(reviewPhase = ReviewPhase.LISTENING, lastAssistantMessage = "", lastUserTranscript = "")
+        }
         session.setPaused(false)
         restartListeningTimer()
     }
@@ -856,7 +863,7 @@ class MainViewModel(
     /** Sa langue à lui, sauf si un doute est formulé dans la langue du message. */
     private fun reviewLanguage(draft: DraftMessage): DraftLanguage {
         if (draft.checks.any { it.status == DraftCheckStatus.TO_CONFIRM }) return draft.language
-        return DraftLanguage.guess(_uiState.value.lastUserTranscript)
+        return DraftLanguage.guess(lastSpokenWords)
     }
 
     /** Lecture demandée d'un geste : elle garde la conversation ouverte s'il y en a une. */
