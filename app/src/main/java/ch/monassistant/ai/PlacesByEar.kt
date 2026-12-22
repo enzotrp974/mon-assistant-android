@@ -74,9 +74,11 @@ internal class PlacesByEar(lines: Sequence<String>) {
         val hasNearbyTwin = bySoundStart[sound.firstOrNull()].orEmpty()
             .any { it.isNearby && it.sound == sound && it.hasSameType() && (type.isEmpty() || particleOf(it.plainCore) == particleOf(plainCore)) }
         // « Beau-Soleil » ou « Beausoleil » : la même rue, l'écriture d'ici l'emporte.
+        // Mais « Lavaux » n'est pas « la Vaux » : sans l'espace, il faut encore le même son.
         val letters = plainCore.replace(" ", "")
-        places.filter { it.letters == letters && it.hasSameType() && (it.isNearby || !hasNearbyTwin) }
-            .minWithOrNull(compareBy({ !it.isNearby }, { it.type.isNotEmpty() }))
+        fun Place.isSameName() = this.plainCore == plainCore || (this.letters == letters && this.sound == sound)
+        places.filter { it.isSameName() && it.hasSameType() && (it.isNearby || !hasNearbyTwin) }
+            .minWithOrNull(compareBy({ !it.isNearby }, { it.plainCore != plainCore }, { it.type.isNotEmpty() }))
             ?.let { return Match.Found(it.written(type)) }
         if (type.isEmpty()) officialPart(plainCore, nearbyOnly = hasNearbyTwin)?.let { return Match.Found(it) }
         if (sound.length < MIN_SOUNDS) return null
