@@ -78,6 +78,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import ch.monassistant.core.model.DraftCheckStatus
 import ch.monassistant.core.model.DraftLanguage
 import ch.monassistant.core.model.DraftMessage
 import ch.monassistant.core.model.QuickRewriteAction
@@ -87,6 +88,7 @@ import ch.monassistant.ui.AssistantScreenMode
 import ch.monassistant.ui.MainUiState
 import ch.monassistant.ui.MainViewModel
 import ch.monassistant.ui.PermissionChecker
+import ch.monassistant.ui.ReviewPhase
 import ch.monassistant.ui.theme.AdaptiveButtonRow
 import ch.monassistant.ui.theme.AssistantButton
 import ch.monassistant.ui.theme.AssistantButtonRole
@@ -98,11 +100,14 @@ import ch.monassistant.ui.theme.MonAssistantTextStyles
 
 private const val HIDDEN_SETTINGS_PRESS_MS = 2000L
 
+private enum class MicAction { START, MODIFY_DRAFT, READ_RECEIVED_MESSAGE }
+
 @Composable
 fun AssistantMainScreen(
     state: MainUiState,
     onToggleSound: () -> Unit,
     onStartVoiceSession: () -> Unit,
+    onReadReceivedMessage: () -> Unit = {},
     onTogglePauseSession: () -> Unit,
     onStopVoiceSession: () -> Unit,
     onDismissContext: () -> Unit,
@@ -121,24 +126,31 @@ fun AssistantMainScreen(
 ) {
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
-    // Vrai quand le micro a été demandé depuis « Modifier à la voix » : on reprend ce geste-là.
-    var micAskedForModify by rememberSaveable { mutableStateOf(false) }
+    // Le geste qui a demandé le micro : on le reprend une fois l'autorisation donnée.
+    var pendingMicAction by rememberSaveable { mutableStateOf(MicAction.START) }
+    val runMicAction = { action: MicAction ->
+        when (action) {
+            MicAction.START -> onStartVoiceSession()
+            MicAction.MODIFY_DRAFT -> onModifyDraftByVoice()
+            MicAction.READ_RECEIVED_MESSAGE -> onReadReceivedMessage()
+        }
+    }
 
     val micPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
-        when {
-            !granted -> onShowFeedback("Active le micro pour parler à ton assistant.", true)
-            micAskedForModify -> onModifyDraftByVoice()
-            else -> onStartVoiceSession()
+        if (granted) {
+            runMicAction(pendingMicAction)
+        } else {
+            onShowFeedback("Active le micro pour parler à ton assistant.", true)
         }
     }
 
-    val withMicPermission = { forModify: Boolean ->
+    val withMicPermission = { action: MicAction ->
         if (PermissionChecker.hasMic(context)) {
-            if (forModify) onModifyDraftByVoice() else onStartVoiceSession()
+            runMicAction(action)
         } else {
-            micAskedForModify = forModify
+            pendingMicAction = action
             micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
         }
     }
@@ -179,7 +191,9 @@ fun AssistantMainScreen(
                 action = { HistoryButton(onClick = onOpenRecentDrafts) }
             )
 
-            if (!state.isContextDismissed && state.activeContext.hasTargetField) {
+            if (state.assistantMode == AssistantScreenMode.DRAFT_REVIEW && state.currentDraft != null) {
+                // Devant son message, toute la place va au texte : le bouton « Coller » dit déjà où il ira.
+            } else if (!state.isContextDismissed && state.activeContext.hasTargetField) {
                 AmbientContextChip(
                     contextSnapshot = state.activeContext,
                     onDismiss = onDismissContext
@@ -221,14 +235,16 @@ fun AssistantMainScreen(
                     onQuickRewrite = onQuickRewrite,
                     onUndoQuickRewrite = onUndoQuickRewrite,
                     onInsertDraft = onInsertDraft,
-                    onModifyByVoice = { withMicPermission(true) },
+                    onModifyByVoice = { withMicPermission(MicAction.MODIFY_DRAFT) },
+                    onStopListening = onStopVoiceSession,
                     onNewMessage = onNewMessage,
                     modifier = Modifier.weight(1f)
                 )
             } else {
                 ConversationContent(
                     state = state,
-                    onStart = { withMicPermission(false) },
+                    onStart = { withMicPermission(MicAction.START) },
+                    onReadReceivedMessage = { withMicPermission(MicAction.READ_RECEIVED_MESSAGE) },
                     onTogglePause = onTogglePauseSession,
                     onStop = onStopVoiceSession,
                     onOpenDraftReview = onOpenDraftReview,
@@ -294,6 +310,7 @@ private fun AmbientContextChip(contextSnapshot: ScreenContextSnapshot, onDismiss
 private fun ConversationContent(
     state: MainUiState,
     onStart: () -> Unit,
+    onReadReceivedMessage: () -> Unit,
     onTogglePause: () -> Unit,
     onStop: () -> Unit,
     onOpenDraftReview: () -> Unit,
@@ -304,6 +321,9 @@ private fun ConversationContent(
     val hasMessages = state.lastAssistantMessage.isNotBlank() || state.lastUserTranscript.isNotBlank()
     val isWelcome = state.sessionState == VoiceSessionState.IDLE && !hasMessages &&
         state.sessionErrorMessage == null
+
+    // Pendant la vérification, le micro se coupe tout seul : ce n'est pas une pause, il n'a rien à reprendre.
+    val orbState = if (state.isProofreading) VoiceSessionState.THINKING else state.sessionState
 
     Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         BoxWithConstraints(modifier = Modifier.weight(1f)) {
@@ -325,10 +345,14 @@ private fun ConversationContent(
                 }
             ) {
                 VoiceOrb(
-                    sessionState = state.sessionState,
+                    sessionState = orbState,
                     audioLevel = state.audioLevel,
                     coreSize = orbSize,
-                    onClick = if (isStopped) onStart else onTogglePause
+                    onClick = when {
+                        isStopped -> onStart
+                        state.isProofreading -> null
+                        else -> onTogglePause
+                    }
                 )
 
                 Column(
@@ -358,6 +382,17 @@ private fun ConversationContent(
                     }
                 }
 
+                if (state.hasReceivedMessage && !hasMessages && state.sessionErrorMessage == null) {
+                    AssistantButton(
+                        text = "Lis-moi son message",
+                        onClick = onReadReceivedMessage,
+                        role = AssistantButtonRole.OUTLINE,
+                        icon = Icons.AutoMirrored.Rounded.VolumeUp,
+                        minHeight = 66.dp,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+
                 if (isWelcome) {
                     ExamplesCard(
                         showBubbleTip = state.permissions.hasOverlay && state.permissions.hasAccessibility,
@@ -375,10 +410,6 @@ private fun ConversationContent(
 
                 state.sessionErrorMessage?.let { message ->
                     FeedbackBanner(message = message, isWarning = true)
-                }
-
-                if (state.fallbackNotice != null) {
-                    NoticeText(text = "Connexion adaptée pour rester fluide.")
                 }
 
                 if (state.currentDraft != null) {
@@ -410,13 +441,15 @@ private fun ConversationContent(
         } else {
             val isPaused = state.sessionState == VoiceSessionState.PAUSED
             AdaptiveButtonRow {
-                AssistantButton(
-                    text = if (isPaused) "Reprendre" else "Pause",
-                    onClick = onTogglePause,
-                    role = if (isPaused) AssistantButtonRole.PRIMARY else AssistantButtonRole.STOP,
-                    icon = if (isPaused) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
-                    minHeight = 66.dp
-                )
+                if (!state.isProofreading) {
+                    AssistantButton(
+                        text = if (isPaused) "Reprendre" else "Pause",
+                        onClick = onTogglePause,
+                        role = if (isPaused) AssistantButtonRole.PRIMARY else AssistantButtonRole.STOP,
+                        icon = if (isPaused) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
+                        minHeight = 66.dp
+                    )
+                }
                 AssistantButton(
                     text = "Arrêter",
                     onClick = onStop,
@@ -596,13 +629,17 @@ private fun DraftReviewContent(
     onUndoQuickRewrite: () -> Unit,
     onInsertDraft: () -> Unit,
     onModifyByVoice: () -> Unit,
+    onStopListening: () -> Unit,
     onNewMessage: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val spokenDraftText = MainViewModel.buildDraftSpokenText(draft)
     val isReading = state.karaokeState.isSpeaking &&
         (state.karaokeState.text == spokenDraftText || state.karaokeState.text == draft.body)
-    val canInsert = !state.isContextDismissed && state.activeContext.hasTargetField
+    val canInsert = state.canInsert
+    val isListening = state.reviewPhase == ReviewPhase.LISTENING
+    // Pendant la relecture à la voix, l'écran ne garde que l'essentiel : le texte et deux gestes.
+    val isGuided = state.reviewPhase != ReviewPhase.OFF
 
     val modifyButton: @Composable () -> Unit = {
         AssistantButton(
@@ -629,6 +666,15 @@ private fun DraftReviewContent(
             modifier = Modifier.fillMaxWidth()
         )
     }
+    val replayButton: @Composable () -> Unit = {
+        AssistantButton(
+            text = "Réécouter",
+            onClick = onToggleKaraoke,
+            role = AssistantButtonRole.SOFT,
+            icon = Icons.AutoMirrored.Rounded.VolumeUp,
+            modifier = Modifier.fillMaxWidth()
+        )
+    }
     val shareButton: @Composable () -> Unit = {
         AssistantButton(
             text = "Partager",
@@ -645,41 +691,51 @@ private fun DraftReviewContent(
         val isTight = maxHeight / LocalDensity.current.fontScale < 560.dp
 
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Text(
-                    text = if (isReading) "Je lis · ${draft.language.displayName}" else "Message prêt · ${draft.language.displayName}",
-                    fontSize = 16.sp,
-                    lineHeight = 22.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = if (isReading) MonAssistantColors.EmeraldInk else MonAssistantColors.InkMuted
-                )
-                Surface(
-                    onClick = onNewMessage,
-                    color = MonAssistantColors.CrispWhite,
-                    contentColor = MonAssistantColors.EmeraldInk,
-                    shape = RoundedCornerShape(999.dp),
-                    border = BorderStroke(1.2.dp, MonAssistantColors.WarmBorder)
+            if (!isTight || !isGuided) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    Text(
+                        text = when {
+                            isReading -> "Je lis · ${draft.language.displayName}"
+                            state.reviewPhase == ReviewPhase.PASTING -> "Parfait !"
+                            isTight -> "Message prêt"
+                            else -> "Message prêt · ${draft.language.displayName}"
+                        },
+                        fontSize = 16.sp,
+                        lineHeight = 22.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (isReading) MonAssistantColors.EmeraldInk else MonAssistantColors.InkMuted,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Surface(
+                        onClick = onNewMessage,
+                        color = MonAssistantColors.CrispWhite,
+                        contentColor = MonAssistantColors.EmeraldInk,
+                        shape = RoundedCornerShape(999.dp),
+                        border = BorderStroke(1.2.dp, MonAssistantColors.WarmBorder)
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Add,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Text(
-                            text = "Nouveau",
-                            fontSize = 15.sp,
-                            lineHeight = 20.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Add,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = "Nouveau",
+                                fontSize = 15.sp,
+                                lineHeight = 20.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
                     }
                 }
             }
@@ -703,7 +759,9 @@ private fun DraftReviewContent(
                         // Laisse la place à l'ombre de la feuille.
                         modifier = Modifier.padding(horizontal = 2.dp, vertical = 2.dp)
                     )
-                    if (isTight) {
+                    DraftChecksCard(draft.checks.filterNot { it.status == DraftCheckStatus.TO_CONFIRM })
+                    if (isTight && isListening) replayButton()
+                    if (isTight && !isGuided) {
                         QuickRewriteChipsRow(
                             language = draft.language,
                             rewritingAction = state.rewritingAction,
@@ -717,7 +775,10 @@ private fun DraftReviewContent(
                 }
             }
 
-            if (!isTight) {
+            val doubts = draft.checks.filter { it.status == DraftCheckStatus.TO_CONFIRM }
+            if (!isGuided) DraftDoubtBanner(doubts)
+
+            if (!isTight && !isGuided) {
                 QuickRewriteChipsRow(
                     language = draft.language,
                     rewritingAction = state.rewritingAction,
@@ -729,6 +790,41 @@ private fun DraftReviewContent(
 
             state.insertionFeedback?.let { message ->
                 FeedbackBanner(message = message, isWarning = state.isFeedbackWarning)
+            }
+
+            if (isGuided) {
+                if (isListening || state.reviewPhase == ReviewPhase.ASKING) {
+                    ReviewListeningPanel(state, isCompact = isTight)
+                }
+                AssistantButton(
+                    text = if (canInsert) "C'est bon · Coller" else "C'est bon · Copier",
+                    onClick = if (canInsert) onInsertDraft else onCopyBody,
+                    icon = Icons.Rounded.Check,
+                    minHeight = 68.dp,
+                    textStyle = MonAssistantTextStyles.BigButtonLabel,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                AdaptiveButtonRow {
+                    AssistantButton(
+                        text = "Arrêter",
+                        onClick = if (isListening) onStopListening else onToggleKaraoke,
+                        role = AssistantButtonRole.STOP,
+                        icon = Icons.Rounded.Stop,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (isListening) {
+                        if (!isTight) replayButton()
+                    } else {
+                        AssistantButton(
+                            text = "Modifier",
+                            onClick = onModifyByVoice,
+                            role = AssistantButtonRole.OUTLINE,
+                            icon = Icons.Rounded.Mic,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+                return@Column
             }
 
             AssistantButton(
@@ -873,6 +969,9 @@ private fun QuickRewriteChipsRow(
 }
 
 private fun statusHeadline(state: MainUiState): String {
+    if (state.isProofreading) {
+        return "Je vérifie les noms et les adresses..."
+    }
     if (state.webVerificationQuery != null) {
         return "Je vérifie sur internet..."
     }
@@ -903,7 +1002,7 @@ private fun friendlyAppLabel(snapshot: ScreenContextSnapshot): String {
     }
 }
 
-private fun buildCopyText(draft: DraftMessage): String {
+internal fun buildCopyText(draft: DraftMessage): String {
     val subject = draft.subject?.trim().orEmpty()
     return if (subject.isNotEmpty()) {
         "$subject\n\n${draft.body}"

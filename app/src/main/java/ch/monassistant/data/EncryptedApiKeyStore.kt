@@ -61,9 +61,15 @@ class EncryptedApiKeyStore(
         }
         return@synchronized try {
             val decoded = json.decodeFromString<GeminiModelConfig>(raw)
+            // Un ancien réglage d'usine, jamais confirmé auprès de Google, suit les nouveaux modèles.
+            val neverDetected = decoded.lastModelRefreshMs <= 0L
+            fun isObsolete(model: String) =
+                model.isBlank() || (neverDetected && GeminiModelConfig.isRetired(model))
             GeminiModelConfig(
-                liveModel = decoded.liveModel.ifBlank { GeminiModelConfig.DEFAULT_LIVE_MODEL },
-                fastModel = decoded.fastModel.ifBlank { GeminiModelConfig.DEFAULT_FAST_MODEL },
+                liveModel = decoded.liveModel.takeUnless(::isObsolete)
+                    ?: GeminiModelConfig.DEFAULT_LIVE_MODEL,
+                fastModel = decoded.fastModel.takeUnless(::isObsolete)
+                    ?: GeminiModelConfig.DEFAULT_FAST_MODEL,
                 voiceName = decoded.voiceName.ifBlank { GeminiModelConfig.DEFAULT_VOICE_NAME },
                 lastModelRefreshMs = decoded.lastModelRefreshMs.coerceAtLeast(0L)
             )

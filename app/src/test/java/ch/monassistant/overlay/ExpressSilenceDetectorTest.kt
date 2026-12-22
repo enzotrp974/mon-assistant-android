@@ -42,14 +42,14 @@ class ExpressSilenceDetectorTest {
     }
 
     @Test
-    fun `stops at max duration 15000ms during continuous speech`() {
+    fun `stops at max duration 60 s during continuous speech`() {
         val detector = SilenceDetector()
 
         assertEquals(SilenceDecision.CONTINUE, detector.onFrame(rms = 1500.0, elapsedMs = 500L))
-        assertEquals(SilenceDecision.CONTINUE, detector.onFrame(rms = 1500.0, elapsedMs = 14_999L))
+        assertEquals(SilenceDecision.CONTINUE, detector.onFrame(rms = 1500.0, elapsedMs = 59_999L))
         assertEquals(
             SilenceDecision.STOP_MAX_DURATION,
-            detector.onFrame(rms = 1500.0, elapsedMs = 15_000L)
+            detector.onFrame(rms = 1500.0, elapsedMs = 60_000L)
         )
     }
 
@@ -63,5 +63,35 @@ class ExpressSilenceDetectorTest {
             detector.onFrame(rms = 80.0, elapsedMs = 8_000L)
         )
         assertFalse(detector.hasDetectedSpeech)
+    }
+
+    @Test
+    fun `stops after his sentence even with an engine running behind him`() {
+        val detector = SilenceDetector()
+        var now = 0L
+        fun play(rms: Double, durationMs: Long): SilenceDecision {
+            val end = now + durationMs
+            var decision = SilenceDecision.CONTINUE
+            while (now < end && decision == SilenceDecision.CONTINUE) {
+                now += 40L
+                decision = detector.onFrame(rms, now)
+            }
+            return decision
+        }
+
+        assertEquals(SilenceDecision.CONTINUE, play(rms = 700.0, durationMs = 1_000L))
+        assertEquals(SilenceDecision.CONTINUE, play(rms = 4_000.0, durationMs = 3_000L))
+        assertEquals(SilenceDecision.CONTINUE, play(rms = 700.0, durationMs = 1_000L))
+        assertEquals(SilenceDecision.CONTINUE, play(rms = 4_000.0, durationMs = 2_000L))
+        assertEquals(SilenceDecision.STOP_SILENCE_AFTER_SPEECH, play(rms = 700.0, durationMs = 3_000L))
+    }
+
+    @Test
+    fun `a bump on the phone does not hide the voice that follows`() {
+        val detector = SilenceDetector()
+        repeat(3) { detector.onFrame(rms = 15_000.0, elapsedMs = 40L * (it + 1)) }
+        for (frame in 4..100) {
+            assertEquals(SilenceDecision.CONTINUE, detector.onFrame(rms = 1_200.0, elapsedMs = 40L * frame))
+        }
     }
 }

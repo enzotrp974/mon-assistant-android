@@ -408,6 +408,12 @@ class AssistantAccessibilityService : AccessibilityService(), ScreenContextProvi
         _sensitiveScreenFlow.value = false
     }
 
+    private fun publishKeyboardVisibility(isVisible: Boolean) {
+        _keyboardVisibleFlow.value = isVisible
+        MonAssistantRuntime.updateKeyboardVisibility(isVisible)
+        if (isVisible && !overlayStartAttempted) ensureOverlayServiceRunning()
+    }
+
     private fun processScreenUpdate(
         eventPackage: String?,
         isStateTransition: Boolean,
@@ -420,15 +426,15 @@ class AssistantAccessibilityService : AccessibilityService(), ScreenContextProvi
         if (imeTopPx != null) {
             MonAssistantRuntime.updateImeTopPx(imeTopPx)
         }
-        if (_keyboardVisibleFlow.value != imeVisible) {
-            _keyboardVisibleFlow.value = imeVisible
-        }
-        MonAssistantRuntime.updateKeyboardVisibility(imeVisible)
-        if (imeTopPx != null && !overlayStartAttempted) {
-            ensureOverlayServiceRunning()
-        }
+        val keyboardJustOpened = imeVisible && !_keyboardVisibleFlow.value
+        // À l'ouverture, on sait d'abord si l'écran est sensible : la bulle n'apparaît jamais sur un mot de passe.
+        if (!keyboardJustOpened) publishKeyboardVisibility(imeVisible)
 
-        val activePkg = resolveActivePackageName(eventPackage, currentWindows) ?: return
+        val activePkg = resolveActivePackageName(eventPackage, currentWindows)
+        if (activePkg == null) {
+            publishKeyboardVisibility(imeVisible)
+            return
+        }
         val ownAppForeground = activePkg == packageName
         MonAssistantRuntime.updateOwnAppForeground(ownAppForeground)
 
@@ -443,6 +449,7 @@ class AssistantAccessibilityService : AccessibilityService(), ScreenContextProvi
         val isSensitive = SensitiveAppGuard.isSensitiveScreen(activePkg, focusedInputPassword)
         if (isSensitive) {
             handleSensitiveScreen(activePkg)
+            publishKeyboardVisibility(imeVisible)
             return
         }
 
@@ -450,9 +457,19 @@ class AssistantAccessibilityService : AccessibilityService(), ScreenContextProvi
             _sensitiveScreenFlow.value = false
         }
         MonAssistantRuntime.updateSensitiveScreen(false)
+        publishKeyboardVisibility(imeVisible)
 
         // Keep the captured target context intact while Dad is inside Mon Assistant itself.
         if (ownAppForeground) {
+            return
+        }
+
+        // La bulle se dessine d'abord : lire tout l'écran pendant que le clavier s'anime la retardait d'une demi-seconde.
+        if (keyboardJustOpened && !forceExtract) {
+            serviceScope.launch {
+                delay(BUBBLE_FIRST_DELAY_MS)
+                processScreenUpdate(eventPackage = null, isStateTransition = isStateTransition, forceExtract = false)
+            }
             return
         }
 
@@ -774,6 +791,7 @@ class AssistantAccessibilityService : AccessibilityService(), ScreenContextProvi
     }
 
     companion object {
+        private const val BUBBLE_FIRST_DELAY_MS = 120L
         private const val MIN_EXTRACTION_INTERVAL_MS = 600L
         private const val NATURAL_RESURFACE_TIMEOUT_MS = 1_200L
         private const val TARGET_SWITCH_TIMEOUT_MS = 1_500L

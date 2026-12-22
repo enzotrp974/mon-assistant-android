@@ -1,7 +1,9 @@
 package ch.monassistant.ai
 
 import ch.monassistant.audio.MediaAudioEngine
+import ch.monassistant.audio.VoiceActivity
 import ch.monassistant.core.contracts.ContactsLookup
+import ch.monassistant.core.contracts.DraftProofreader
 import ch.monassistant.core.contracts.LiveAssistantSession
 import ch.monassistant.core.contracts.MemoryRepository
 import ch.monassistant.core.contracts.ModelSelfHealer
@@ -16,10 +18,15 @@ import ch.monassistant.core.model.ScreenContextSnapshot
 import ch.monassistant.core.model.UserProfile
 import ch.monassistant.core.model.VoiceSessionState
 import ch.monassistant.core.model.VoiceUiEvent
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -37,25 +44,24 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
-import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
 import java.io.ByteArrayOutputStream
-import java.io.IOException
 import java.util.Base64
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Real-time Gemini Live API session (BidiGenerateContent WebSocket) with local tool handling
- * (`propose_draft`, `search_contacts`, `save_memory`) + Google Search grounding, plus automatic
+ * (`propose_draft`, `finish_draft`, `search_contacts`, `save_memory`, `save_profile`) + Google Search grounding, plus automatic
  * resilient fallback to Gemini REST generateContent if WebSocket fails or drops.
  */
 class GeminiLiveSession(
@@ -64,7 +70,8 @@ class GeminiLiveSession(
     private val memoryRepository: MemoryRepository,
     private val audioEngine: MediaAudioEngine = MediaAudioEngine(),
     private val httpClient: OkHttpClient = defaultOkHttpClient(),
-    private val modelSelfHealer: ModelSelfHealer? = null
+    private val modelSelfHealer: ModelSelfHealer? = null,
+    private val proofreader: DraftProofreader? = null
 ) : LiveAssistantSession {
 
     private val _stateFlow = MutableStateFlow(VoiceSessionState.IDLE)
@@ -87,10 +94,42 @@ class GeminiLiveSession(
     private val liveModelHealAttempted = AtomicBoolean(false)
     private val liveModelHealInProgress = AtomicBoolean(false)
 
+    /** Passe à false si Google refuse un réglage récent : on repart alors avec le réglage minimal. */
+    private val conversationTuning = AtomicBoolean(true)
+    private val resumeAttempts = AtomicInteger(0)
+    private val latestDraftRequest = AtomicInteger(0)
+    private val proofreadingCount = AtomicInteger(0)
+
+    @Volatile
+    private var resumptionHandle: String? = null
+
+    /** Dernier brouillon montré : sans lui, il n'y a rien à valider. */
+    @Volatile
+    private var reviewableDraft = false
+    @Volatile
+    private var shownDraft: DraftMessage? = null
+    @Volatile
+    private var draftShownAtNanos = 0L
+
+    /** Un « c'est bon » dit devant un doute est revérifié une fois, jamais deux. */
+    @Volatile
+    private var hasInsistedOnDoubt = false
+    @Volatile
+    private var insistedAtNanos = 0L
+    @Volatile
+    private var hasSpokenSinceDoubt = false
+
+    private val cancelledToolCalls: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private val runningProofreads = ConcurrentHashMap<String, Job>()
+    private val voiceActivity = VoiceActivity()
+
+    @Volatile
+    private var restTools = RestTools.SEARCH_WITH_SERVER_FLAG
+
     private val restClient: OkHttpClient by lazy {
         httpClient.newBuilder()
-            .readTimeout(35, TimeUnit.SECONDS)
-            .writeTimeout(35, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .callTimeout(25, TimeUnit.SECONDS)
             .build()
     }
 
@@ -142,7 +181,7 @@ class GeminiLiveSession(
             _stateFlow.value = VoiceSessionState.ERROR
             emitEvent(
                 VoiceUiEvent.SessionError(
-                    "Clé API Gemini manquante. Ouvre les réglages pour la configurer."
+                    "Il me manque ma clé pour me connecter. Demande de l'aide pour la remettre."
                 )
             )
             return
@@ -160,6 +199,17 @@ class GeminiLiveSession(
         paused.set(false)
         liveModelHealAttempted.set(false)
         liveModelHealInProgress.set(false)
+        conversationTuning.set(true)
+        resumeAttempts.set(0)
+        latestDraftRequest.set(0)
+        proofreadingCount.set(0)
+        resumptionHandle = null
+        reviewableDraft = context.isReviewingDraft
+        shownDraft = null
+        hasInsistedOnDoubt = false
+        cancelledToolCalls.clear()
+        runningProofreads.clear()
+        restTools = RestTools.SEARCH_WITH_SERVER_FLAG
         pendingTextTurns.clear()
         clearTranscriptBuffers()
         resetFallbackState()
@@ -171,20 +221,31 @@ class GeminiLiveSession(
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         sessionScope = scope
 
-        val wsRequest = Request.Builder()
-            .url(LIVE_WS_ENDPOINT)
-            .header("x-goog-api-key", apiKey)
-            .build()
+        openLiveSocket(scope)
+    }
 
+    private fun openLiveSocket(scope: CoroutineScope) {
+        val wsRequest = Request.Builder()
+            .url(GeminiEndpoints.live)
+            .header("x-goog-api-key", currentApiKey)
+            .build()
         webSocket = httpClient.newWebSocket(wsRequest, createWebSocketListener(scope))
     }
 
     override fun sendTextTurn(text: String) {
         val clean = text.trim()
         if (clean.isBlank() || !active.get()) return
-
         emitEvent(VoiceUiEvent.TranscriptUser(clean))
+        sendUserContent(clean)
+    }
 
+    override fun sendInstruction(text: String) {
+        val clean = text.trim()
+        if (clean.isBlank() || !active.get()) return
+        sendUserContent(clean)
+    }
+
+    private fun sendUserContent(clean: String) {
         if (fallbackMode.get()) {
             sessionScope?.launch {
                 processFallbackTextTurn(clean)
@@ -217,9 +278,12 @@ class GeminiLiveSession(
     }
 
     override fun setPaused(paused: Boolean) {
-        this.paused.set(paused)
+        val wasPaused = this.paused.getAndSet(paused)
         audioEngine.setPaused(paused)
         if (paused) {
+            if (!wasPaused && setupCompleted.get() && !fallbackMode.get()) {
+                webSocket?.send(LiveProtocolParser.buildAudioStreamEnd())
+            }
             audioEngine.flushPlayback()
             synchronized(fallbackLock) {
                 fallbackVadBuffer.reset()
@@ -231,7 +295,9 @@ class GeminiLiveSession(
                 _stateFlow.value = VoiceSessionState.PAUSED
             }
         } else if (active.get()) {
-            if (_stateFlow.value == VoiceSessionState.PAUSED) {
+            val isWaitingForNothing = _stateFlow.value == VoiceSessionState.THINKING &&
+                !fallbackProcessingTurn.get() && proofreadingCount.get() == 0
+            if (_stateFlow.value == VoiceSessionState.PAUSED || isWaitingForNothing) {
                 _stateFlow.value = VoiceSessionState.LISTENING
             }
         }
@@ -261,15 +327,18 @@ class GeminiLiveSession(
         return object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 if (!active.get() || this@GeminiLiveSession.webSocket !== webSocket) return
-                val systemPrompt = PromptBuilder.buildLiveSystemInstruction(
-                    context = currentContext,
-                    profile = currentProfile,
-                    memories = currentMemories
-                )
+                val handle = resumptionHandle.takeIf { conversationTuning.get() }
+                val systemPrompt = if (handle == null) {
+                    buildInstructionWithConversationSoFar()
+                } else {
+                    PromptBuilder.buildLiveSystemInstruction(currentContext, currentProfile, currentMemories)
+                }
                 val setupJson = LiveProtocolParser.buildSetupMessage(
                     model = currentModelConfig.liveModel,
                     voiceName = currentProfile.preferredVoiceName.ifBlank { currentModelConfig.voiceName },
-                    systemInstruction = systemPrompt
+                    systemInstruction = systemPrompt,
+                    withConversationTuning = conversationTuning.get(),
+                    resumptionHandle = handle
                 )
                 webSocket.send(setupJson)
             }
@@ -285,13 +354,14 @@ class GeminiLiveSession(
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                if (active.get() && code != 1000 && this@GeminiLiveSession.webSocket === webSocket) {
+                // Notre propre arrêt met d'abord `webSocket` à null : ici, c'est toujours le serveur qui ferme.
+                if (active.get() && this@GeminiLiveSession.webSocket === webSocket) {
                     handleLiveDisconnect(scope, webSocket, "$code $reason", "Connexion vocale interrompue, passage en mode secours.")
                 }
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                if (active.get() && code != 1000 && this@GeminiLiveSession.webSocket === webSocket) {
+                if (active.get() && this@GeminiLiveSession.webSocket === webSocket) {
                     handleLiveDisconnect(scope, webSocket, "$code $reason", "Connexion vocale fermée, passage en mode secours.")
                 }
             }
@@ -300,12 +370,7 @@ class GeminiLiveSession(
                 if (!active.get() || this@GeminiLiveSession.webSocket !== webSocket) return
                 val code = response?.code
                 if (code == 401 || code == 403) {
-                    active.set(false)
-                    audioEngine.stop()
-                    _stateFlow.value = VoiceSessionState.ERROR
-                    emitEvent(
-                        VoiceUiEvent.SessionError("Clé API Gemini refusée. Vérifie la clé dans les réglages.")
-                    )
+                    endWithError(KEY_REFUSED_MESSAGE)
                     return
                 }
                 handleLiveDisconnect(
@@ -328,6 +393,8 @@ class GeminiLiveSession(
             // A self-heal reconnect is already in flight (e.g. triggered by onClosing just before onClosed).
             return
         }
+        if (reconnectWithoutRecentSettings(scope, diagnosticReason) || resumeConversation(scope)) return
+
         val healer = modelSelfHealer
         if (!setupCompleted.get() &&
             healer != null &&
@@ -340,11 +407,7 @@ class GeminiLiveSession(
                     val healed = runCatching { healer.healAfterModelError(diagnosticReason) }.getOrDefault(false)
                     if (healed && active.get() && !fallbackMode.get() && this@GeminiLiveSession.webSocket === failedSocket) {
                         currentModelConfig = keyStore.getModelConfig()
-                        val wsRequest = Request.Builder()
-                            .url(LIVE_WS_ENDPOINT)
-                            .header("x-goog-api-key", currentApiKey)
-                            .build()
-                        this@GeminiLiveSession.webSocket = httpClient.newWebSocket(wsRequest, createWebSocketListener(scope))
+                        openLiveSocket(scope)
                     } else {
                         activateFallback(fallbackMessage)
                     }
@@ -355,6 +418,52 @@ class GeminiLiveSession(
             return
         }
         activateFallback(fallbackMessage)
+    }
+
+    /** 1007 avant la fin de la connexion : un réglage n'est pas accepté, pas forcément le modèle. */
+    private fun reconnectWithoutRecentSettings(scope: CoroutineScope, reason: String): Boolean {
+        if (setupCompleted.get() || !reason.startsWith("1007")) return false
+        if (!conversationTuning.compareAndSet(true, false)) return false
+        resumptionHandle = null
+        openLiveSocket(scope)
+        return true
+    }
+
+    /** Une erreur affichée ferme aussi le micro : sinon il parlerait à une app qui ne répond plus. */
+    private fun endWithError(message: String) {
+        active.set(false)
+        audioEngine.stop()
+        _stateFlow.value = VoiceSessionState.ERROR
+        emitEvent(VoiceUiEvent.SessionError(message))
+    }
+
+    private fun contextWithShownDraft(): ScreenContextSnapshot = shownDraft?.let {
+        currentContext.copy(
+            existingDraft = it.body,
+            existingSubject = it.subject.orEmpty(),
+            isReviewingDraft = true,
+            pendingDoubts = it.doubts
+        )
+    } ?: currentContext
+
+    /** Sans reprise possible côté Gemini, la nouvelle connexion doit connaître le brouillon et ce qui s'est dit. */
+    private fun buildInstructionWithConversationSoFar(): String {
+        val turns = synchronized(fallbackLock) { liveTranscriptTurns.toList() }
+        return PromptBuilder.buildLiveSystemInstruction(contextWithShownDraft(), currentProfile, currentMemories) +
+            PromptBuilder.buildConversationSoFar(turns)
+    }
+
+    /** Coupure en pleine conversation : on la reprend où elle en était, avec la même voix. */
+    private fun resumeConversation(scope: CoroutineScope): Boolean {
+        if (fallbackMode.get()) return false
+        if (!setupCompleted.get() || resumeAttempts.incrementAndGet() > MAX_RESUME_ATTEMPTS) return false
+        setupCompleted.set(false)
+        audioEngine.flushPlayback()
+        // La phrase coupée en route fait partie de ce que la nouvelle connexion doit savoir.
+        snapshotCompletedLiveTurn()
+        clearTranscriptBuffers()
+        openLiveSocket(scope)
+        return true
     }
 
     private fun handleRawServerMessage(
@@ -376,6 +485,8 @@ class GeminiLiveSession(
                 is LiveServerEvent.InputTranscript -> {
                     val combined = appendTranscriptFragment(userTranscriptBuffer, event.text)
                     if (combined.isNotEmpty()) {
+                        // Un bout de phrase arrivé en retard répète son « c'est bon » d'avant la question.
+                        if (System.nanoTime() - insistedAtNanos > MIN_NANOS_BEFORE_ACCEPT) hasSpokenSinceDoubt = true
                         emitEvent(VoiceUiEvent.TranscriptUser(combined))
                     }
                 }
@@ -395,7 +506,9 @@ class GeminiLiveSession(
                 }
                 is LiveServerEvent.WebSearchQueries -> {
                     val query = event.queries.firstOrNull().orEmpty()
-                    if (query.isNotBlank()) {
+                    // Google cite souvent sa recherche avec sa réponse : elle est alors finie, et c'est à lui de parler.
+                    val hasAlreadyAnswered = synchronized(assistantTranscriptBuffer) { assistantTranscriptBuffer.isNotEmpty() }
+                    if (query.isNotBlank() && !hasAlreadyAnswered) {
                         emitEvent(VoiceUiEvent.WebVerificationStarted(query))
                     }
                 }
@@ -407,26 +520,43 @@ class GeminiLiveSession(
                 LiveServerEvent.TurnComplete -> {
                     snapshotCompletedLiveTurn()
                     clearTranscriptBuffers()
-                    _stateFlow.value = if (paused.get()) VoiceSessionState.PAUSED else VoiceSessionState.LISTENING
+                    showWaitingState()
                 }
                 is LiveServerEvent.ToolCall -> {
                     _stateFlow.value = VoiceSessionState.THINKING
                     scope.launch {
-                        val responses = executeToolCalls(event.calls)
+                        val responses = executeToolCalls(event.calls).filterNot { it.id in cancelledToolCalls }
+                        if (responses.isEmpty()) {
+                            // Gemini a annulé sa demande (il a repris la parole) : répondre couperait la connexion.
+                            if (active.get() && _stateFlow.value == VoiceSessionState.THINKING) showWaitingState()
+                            return@launch
+                        }
                         if (active.get() && !fallbackMode.get() && this@GeminiLiveSession.webSocket === socket) {
                             socket.send(LiveProtocolParser.buildToolResponse(responses))
+                            if (responses.none(::needsSpokenReply)) showWaitingState()
                         }
                     }
                 }
-                is LiveServerEvent.ToolCallCancellation -> Unit
-                is LiveServerEvent.GoAway -> {
-                    // Server asked to wind down; fallback keeps Dad uninterrupted once socket closes
-                    activateFallback("Relais automatique vers le mode secours pour continuer sans coupure.")
+                is LiveServerEvent.ToolCallCancellation -> {
+                    cancelledToolCalls.addAll(event.ids)
+                    event.ids.forEach { runningProofreads[it]?.cancel() }
                 }
+                is LiveServerEvent.SessionResumption -> resumptionHandle = event.handle
+                // Google prévient avant de couper : la reprise se fait quand la connexion se ferme vraiment.
+                is LiveServerEvent.GoAway -> Unit
                 is LiveServerEvent.ServerError -> {
                     activateFallback("Incident vocal temporaire, passage en mode secours.")
                 }
             }
+        }
+    }
+
+    /** Rien à dire ni à lire : il écoute, sauf si une vérification est encore en cours. */
+    private fun showWaitingState() {
+        _stateFlow.value = when {
+            proofreadingCount.get() > 0 -> VoiceSessionState.THINKING
+            paused.get() -> VoiceSessionState.PAUSED
+            else -> VoiceSessionState.LISTENING
         }
     }
 
@@ -447,8 +577,9 @@ class GeminiLiveSession(
         return audioEngine.start(
             onAudioCaptured = { pcm16k ->
                 if (!active.get() || paused.get()) return@start
+                val isVoice = voiceActivity.isVoice(MediaAudioEngine.computeNormalizedRms(pcm16k))
                 if (fallbackMode.get()) {
-                    onFallbackAudioCaptured(pcm16k)
+                    onFallbackAudioCaptured(pcm16k, isVoice)
                 } else if (setupCompleted.get()) {
                     val ws = webSocket ?: return@start
                     ws.send(LiveProtocolParser.buildRealtimeAudioInput(pcm16k))
@@ -466,8 +597,11 @@ class GeminiLiveSession(
     private suspend fun executeToolCalls(calls: List<LiveFunctionCall>): List<LiveFunctionResponsePayload> {
         val responses = mutableListOf<LiveFunctionResponsePayload>()
         for (call in calls) {
+            if (call.id in cancelledToolCalls) continue
             val resultObj = when (call.name) {
-                LiveProtocolParser.TOOL_PROPOSE_DRAFT -> handleProposeDraftTool(call.args)
+                LiveProtocolParser.TOOL_PROPOSE_DRAFT -> handleProposeDraftTool(call.id, call.args)
+                LiveProtocolParser.TOOL_FINISH_DRAFT -> handleFinishDraftTool()
+                LiveProtocolParser.TOOL_SAVE_PROFILE -> handleSaveProfileTool(call.args)
                 LiveProtocolParser.TOOL_SEARCH_CONTACTS -> handleSearchContactsTool(call.args)
                 LiveProtocolParser.TOOL_SAVE_MEMORY -> handleSaveMemoryTool(call.args)
                 else -> buildJsonObject {
@@ -483,7 +617,7 @@ class GeminiLiveSession(
         return responses
     }
 
-    private suspend fun handleProposeDraftTool(args: JsonObject): JsonObject {
+    private suspend fun handleProposeDraftTool(callId: String, args: JsonObject): JsonObject {
         val body = args.stringArg("body").trim()
         if (body.isBlank()) {
             return buildJsonObject {
@@ -500,7 +634,7 @@ class GeminiLiveSession(
         val language = DraftLanguage.fromCode(args.stringArg("language"))
         val spokenSummary = args.stringArg("spoken_summary").trim().takeIf { it.isNotBlank() }
 
-        val draft = DraftMessage(
+        val written = DraftMessage(
             id = UUID.randomUUID().toString(),
             subject = subject,
             body = body,
@@ -509,13 +643,140 @@ class GeminiLiveSession(
             targetPackage = currentContext.packageName.takeIf { it.isNotBlank() }
         )
 
+        val requestNumber = latestDraftRequest.incrementAndGet()
+        runningProofreads.values.forEach { it.cancel() }
+        val draft = proofreadUnlessCancelled(callId, written)
+        // Il a déjà demandé autre chose pendant la vérification : seul le dernier brouillon compte.
+        if (draft == null || requestNumber != latestDraftRequest.get() || callId in cancelledToolCalls || !active.get()) {
+            if (active.get() && proofreadingCount.get() == 0) emitEvent(VoiceUiEvent.ProofreadingCancelled)
+            return buildJsonObject {
+                put("status", "replaced_by_newer_draft")
+                put("scheduling", "SILENT")
+            }
+        }
+
         runCatching { memoryRepository.saveRecentDraft(draft) }
+        reviewableDraft = true
+        shownDraft = draft
+        draftShownAtNanos = System.nanoTime()
+        hasInsistedOnDoubt = false
+        // Avant de répondre à Gemini : sinon sa voix pourrait démarrer par-dessus la lecture.
+        if (!isMutedFlow.value) setPaused(true)
         emitEvent(VoiceUiEvent.DraftProposed(draft))
 
         return buildJsonObject {
-            put("status", "proposed")
-            put("draft_id", draft.id)
+            put("status", "displayed_and_being_read_aloud")
+            put("displayed_body", draft.body)
+            draft.subject?.let { put("displayed_subject", it) }
+            put("to_confirm_with_user", buildJsonArray {
+                draft.doubts.forEach { add(JsonPrimitive(it)) }
+            })
+            put(
+                "instruction",
+                "Le téléphone lit ce texte puis lui demande si c'est bon ou s'il veut changer quelque chose. Ne dis rien, attends sa réponse."
+            )
+            put("scheduling", "SILENT")
         }
+    }
+
+    /** `null` si une demande plus récente ou Gemini lui-même a rendu cette vérification inutile. */
+    private suspend fun proofreadUnlessCancelled(callId: String, written: DraftMessage): DraftMessage? = coroutineScope {
+        val proofread = async { proofreadBeforeShowing(written) }
+        runningProofreads[callId] = proofread
+        try {
+            proofread.await()
+        } catch (cancelled: CancellationException) {
+            ensureActive()
+            null
+        } finally {
+            runningProofreads.remove(callId, proofread)
+        }
+    }
+
+    private suspend fun proofreadBeforeShowing(draft: DraftMessage): DraftMessage {
+        val reader = proofreader ?: return draft
+        proofreadingCount.incrementAndGet()
+        return try {
+            if (reader.needsWebCheck(draft, currentProfile, currentMemories)) {
+                emitEvent(VoiceUiEvent.ProofreadingStarted)
+            }
+            reader.proofread(draft, spokenByUserSoFar(), currentProfile, currentMemories)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            draft
+        } finally {
+            proofreadingCount.decrementAndGet()
+        }
+    }
+
+    private fun spokenByUserSoFar(): String {
+        val current = synchronized(userTranscriptBuffer) { userTranscriptBuffer.toString().trim() }
+        return synchronized(fallbackLock) {
+            (liveTranscriptTurns.filter { it.first == "user" }.map { it.second } + current)
+                .filter { it.isNotBlank() }
+                .joinToString("\n")
+        }
+    }
+
+    /**
+     * Pendant la lecture, le micro est en pause : une validation à ce moment-là ne vient pas de lui.
+     * Juste après l'affichage, elle répond à la version d'avant : il n'a pas encore entendu celle-ci.
+     */
+    private fun handleFinishDraftTool(): JsonObject {
+        val isJustShown = System.nanoTime() - draftShownAtNanos < MIN_NANOS_BEFORE_ACCEPT
+        val accepted = reviewableDraft && !paused.get() && proofreadingCount.get() == 0 && !isJustShown
+        val doubts = contextWithShownDraft().pendingDoubts
+        if (accepted && doubts.isNotEmpty() && !hasAnsweredDoubt()) {
+            if (!hasInsistedOnDoubt) {
+                hasInsistedOnDoubt = true
+                hasSpokenSinceDoubt = false
+                insistedAtNanos = System.nanoTime()
+            }
+            return buildJsonObject {
+                put("status", STATUS_DOUBT_PENDING)
+                put("to_confirm_with_user", buildJsonArray { doubts.forEach { add(JsonPrimitive(it)) } })
+                put(
+                    "instruction",
+                    "Pose-lui la question en une phrase très simple et attends sa réponse. Ensuite seulement : corrige avec " +
+                        "`propose_draft`, ou rappelle `finish_draft` s'il veut garder le texte tel quel."
+                )
+            }
+        }
+        if (accepted) emitEvent(VoiceUiEvent.DraftAccepted)
+        return buildJsonObject {
+            put("status", if (accepted) "accepted" else "too_early")
+            put("scheduling", "SILENT")
+        }
+    }
+
+    /** Rappeler l'outil dans la foulée n'est pas une réponse : il faut que lui ait reparlé. */
+    private fun hasAnsweredDoubt(): Boolean = hasInsistedOnDoubt && hasSpokenSinceDoubt
+
+    /** Après un brouillon ou une validation, le téléphone prend le relais ; un doute, lui, demande une question. */
+    private fun needsSpokenReply(response: LiveFunctionResponsePayload): Boolean =
+        response.name !in TOOLS_WITHOUT_REPLY ||
+            (response.response["status"] as? JsonPrimitive)?.content == STATUS_DOUBT_PENDING
+
+    private suspend fun handleSaveProfileTool(args: JsonObject): JsonObject {
+        val firstName = args.stringArg("first_name").trim().take(60)
+        val signature = args.stringArg("signature").trim().take(300)
+        val phone = args.stringArg("phone").trim().take(40)
+        val address = args.stringArg("address").trim().take(200)
+        if (listOf(firstName, signature, phone, address).all { it.isBlank() }) {
+            return buildJsonObject { put("status", "ignored") }
+        }
+        // On relit le profil enregistré : les réglages ont pu changer depuis le début de la conversation.
+        val saved = runCatching { memoryRepository.getProfile() }.getOrDefault(currentProfile)
+        val updated = saved.copy(
+            firstName = firstName.ifBlank { saved.firstName },
+            signature = signature.ifBlank { saved.signature },
+            phone = phone.ifBlank { saved.phone },
+            address = address.ifBlank { saved.address }
+        )
+        val isSaved = runCatching { memoryRepository.saveProfile(updated) }.isSuccess
+        if (isSaved) currentProfile = updated
+        return buildJsonObject { put("status", if (isSaved) "saved" else "error") }
     }
 
     private suspend fun handleSearchContactsTool(args: JsonObject): JsonObject {
@@ -606,15 +867,14 @@ class GeminiLiveSession(
         }
     }
 
-    private fun onFallbackAudioCaptured(pcm16k: ByteArray) {
+    private fun onFallbackAudioCaptured(pcm16k: ByteArray, isVoice: Boolean) {
         if (fallbackProcessingTurn.get() || paused.get()) return
 
-        val level = MediaAudioEngine.computeNormalizedRms(pcm16k)
         val now = System.currentTimeMillis()
         var completedUtterance: ByteArray? = null
 
         synchronized(fallbackLock) {
-            if (level >= FALLBACK_SPEECH_THRESHOLD) {
+            if (isVoice) {
                 if (!fallbackSpeechActive) {
                     fallbackSpeechActive = true
                     fallbackSpeechStartMs = now
@@ -630,7 +890,7 @@ class GeminiLiveSession(
                 val silentFor = now - fallbackLastSpeechMs
                 val totalDuration = now - fallbackSpeechStartMs
                 if (shouldFlushFallbackUtterance(
-                        isAboveSpeechThreshold = level >= FALLBACK_SPEECH_THRESHOLD,
+                        isAboveSpeechThreshold = isVoice,
                         silentDurationMs = silentFor,
                         totalDurationMs = totalDuration,
                         bufferedBytes = fallbackVadBuffer.size()
@@ -702,11 +962,9 @@ class GeminiLiveSession(
     }
 
     private suspend fun runFallbackGenerateContentTurn(userContent: JsonObject) {
-        var modelId = currentModelConfig.fastModel.trim().removePrefix("models/")
-            .ifBlank { GeminiModelConfig.DEFAULT_FAST_MODEL }
-        var url = "https://generativelanguage.googleapis.com/v1beta/models/$modelId:generateContent"
+        hasSpokenSinceDoubt = true
         val systemPrompt = PromptBuilder.buildFallbackConversationPrompt(
-            context = currentContext,
+            context = contextWithShownDraft(),
             profile = currentProfile,
             memories = currentMemories
         )
@@ -716,78 +974,47 @@ class GeminiLiveSession(
             trimFallbackHistorySafely(fallbackHistory, maxEntries = 16)
         }
 
-        var includeGoogleSearch = true
-        var restHealAttempted = false
+        // Un même tour finit avec le modèle qui l'a commencé : ses appels d'outils portent sa signature.
+        var isOnBackupModel = false
         repeat(3) {
             if (!active.get()) return
-            val contentsSnapshot = synchronized(fallbackLock) {
+            val contents = synchronized(fallbackLock) {
                 buildJsonArray { fallbackHistory.forEach { add(it) } }
             }
+            var backupReply: WebReply? = null
+            suspend fun askBackup(): WebReply =
+                askRest(GeminiModelConfig.BACKUP_FAST_MODEL, systemPrompt, contents, RestTools.FUNCTIONS_ONLY)
+                    .also { backupReply = it }
 
-            var responseJson = executeFallbackRestCall(
-                url = url,
-                systemPrompt = systemPrompt,
-                contentsSnapshot = contentsSnapshot,
-                includeGoogleSearch = includeGoogleSearch
-            ).let { result ->
-                if (result.httpCode == 400 && includeGoogleSearch) {
-                    // Some Gemini Flash endpoints reject combining googleSearch + functionDeclarations;
-                    // retry seamlessly with functionDeclarations alone.
-                    includeGoogleSearch = false
-                    executeFallbackRestCall(
-                        url = url,
-                        systemPrompt = systemPrompt,
-                        contentsSnapshot = contentsSnapshot,
-                        includeGoogleSearch = false
-                    )
-                } else {
-                    result
-                }
+            val reply = if (isOnBackupModel) {
+                askBackup()
+            } else {
+                firstGoodReply(BACKUP_AFTER_MS, main = { askMainRestModel(systemPrompt, contents) }, backup = ::askBackup)
             }
+            isOnBackupModel = reply === backupReply
 
-            // Self-heal REST fallback model automatically if Google deprecates or renames fastModel.
-            if (!responseJson.isSuccess &&
-                !responseJson.networkError &&
-                !restHealAttempted &&
-                (responseJson.httpCode == 404 || responseJson.httpCode == 400) &&
-                modelSelfHealer != null
-            ) {
-                restHealAttempted = true
-                val healed = runCatching {
-                    modelSelfHealer?.healAfterModelError("${responseJson.httpCode} ${responseJson.body}") ?: false
-                }.getOrDefault(false)
-                if (healed) {
-                    currentModelConfig = keyStore.getModelConfig()
-                    modelId = currentModelConfig.fastModel.trim().removePrefix("models/")
-                        .ifBlank { GeminiModelConfig.DEFAULT_FAST_MODEL }
-                    url = "https://generativelanguage.googleapis.com/v1beta/models/$modelId:generateContent"
-                    responseJson = executeFallbackRestCall(
-                        url = url,
-                        systemPrompt = systemPrompt,
-                        contentsSnapshot = contentsSnapshot,
-                        includeGoogleSearch = includeGoogleSearch
-                    )
-                }
-            }
-
-            if (responseJson.networkError) {
-                emitEvent(
-                    VoiceUiEvent.SessionError(
-                        "Pas de connexion internet pour le moment. Réessaie dès que le réseau revient."
-                    )
-                )
+            if (GeminiRestExpressClient.isKeyRefusal(reply.code, reply.body)) {
+                endWithError(KEY_REFUSED_MESSAGE)
                 return
             }
-            if (!responseJson.isSuccess) {
-                emitEvent(
-                    VoiceUiEvent.SessionError(
-                        "Le serveur Gemini est temporairement indisponible (${responseJson.httpCode})."
-                    )
+            if (!reply.isSuccess) {
+                endWithError(
+                    when (reply.code) {
+                        0 -> "Pas de connexion internet pour le moment. Réessaie dès que le réseau revient."
+                        429 -> "J'ai trop travaillé d'un coup. Attends une minute, puis réessaie."
+                        else -> "Je n'arrive pas à répondre pour le moment. Réessaie dans une minute."
+                    }
                 )
                 return
             }
 
-            val parsed = parseFallbackRestCandidate(responseJson.body) ?: return
+            val parsed = parseFallbackRestCandidate(reply.body)
+                ?.takeIf { it.text.isNotBlank() || it.functionCalls.isNotEmpty() }
+            if (parsed == null) {
+                // Réponse vide : sans un mot, il croirait que l'app est bloquée.
+                emitEvent(VoiceUiEvent.TranscriptAssistant("Je n'ai pas bien compris. Tu peux répéter ?"))
+                return
+            }
             synchronized(fallbackLock) {
                 fallbackHistory.add(parsed.modelContent)
             }
@@ -821,55 +1048,63 @@ class GeminiLiveSession(
             synchronized(fallbackLock) {
                 fallbackHistory.add(functionResponseContent)
             }
+            // Le téléphone prend le relais (lecture ou collage) : rien à ajouter tant qu'il n'a pas parlé.
+            if (toolResults.none(::needsSpokenReply)) return
         }
     }
 
-    private data class RestCallResult(
-        val isSuccess: Boolean,
-        val httpCode: Int = 0,
-        val body: String = "",
-        val networkError: Boolean = false
-    )
+    private enum class RestTools { SEARCH_WITH_SERVER_FLAG, SEARCH, FUNCTIONS_ONLY }
 
-    private fun executeFallbackRestCall(
-        url: String,
+    /** Si Google a retiré ou renommé le modèle, on en trouve un autre et on recommence une fois. */
+    private suspend fun askMainRestModel(systemPrompt: String, contents: JsonArray): WebReply {
+        val reply = askWithBestTools(systemPrompt, contents)
+        val isModelRefused = (reply.code == 400 || reply.code == 404) &&
+            !GeminiRestExpressClient.isKeyRefusal(reply.code, reply.body)
+        if (!isModelRefused || modelSelfHealer?.healAfterModelError("${reply.code} ${reply.body}") != true) return reply
+        currentModelConfig = keyStore.getModelConfig()
+        restTools = RestTools.SEARCH_WITH_SERVER_FLAG
+        return askWithBestTools(systemPrompt, contents)
+    }
+
+    /** Recherche refusée par le modèle (400) ou par une clé gratuite (429) : on descend d'un cran. */
+    private suspend fun askWithBestTools(systemPrompt: String, contents: JsonArray): WebReply {
+        val model = currentModelConfig.fastModel.trim().removePrefix("models/")
+            .ifBlank { GeminiModelConfig.DEFAULT_FAST_MODEL }
+        if (SearchAllowance.isRefused) restTools = RestTools.FUNCTIONS_ONLY
+        while (true) {
+            val attempted = restTools
+            val reply = askRest(model, systemPrompt, contents, attempted)
+            if (attempted == RestTools.FUNCTIONS_ONLY) return reply
+            restTools = when {
+                reply.code == 429 -> RestTools.FUNCTIONS_ONLY
+                reply.code == 400 && !GeminiRestExpressClient.isKeyRefusal(reply.code, reply.body) ->
+                    RestTools.entries[attempted.ordinal + 1]
+                else -> return reply
+            }
+        }
+    }
+
+    private suspend fun askRest(
+        model: String,
         systemPrompt: String,
-        contentsSnapshot: JsonArray,
-        includeGoogleSearch: Boolean
-    ): RestCallResult {
-        val requestBody = buildJsonObject {
+        contents: JsonArray,
+        tools: RestTools
+    ): WebReply {
+        val payload = buildJsonObject {
             put("systemInstruction", buildJsonObject {
-                put("parts", buildJsonArray {
-                    add(buildJsonObject {
-                        put("text", systemPrompt)
-                    })
-                })
+                put("parts", buildJsonArray { add(buildJsonObject { put("text", systemPrompt) }) })
             })
-            put("contents", contentsSnapshot)
-            if (includeGoogleSearch) {
-                put("tools", LiveProtocolParser.buildLiveToolsJsonArray())
-                put("toolConfig", buildJsonObject {
-                    put("includeServerSideToolInvocations", true)
-                })
-            } else {
+            put("contents", contents)
+            if (tools == RestTools.FUNCTIONS_ONLY) {
                 put("tools", LiveProtocolParser.buildFunctionDeclarationsOnlyToolsJsonArray())
+            } else {
+                put("tools", LiveProtocolParser.buildLiveToolsJsonArray())
+            }
+            if (tools == RestTools.SEARCH_WITH_SERVER_FLAG) {
+                put("toolConfig", buildJsonObject { put("includeServerSideToolInvocations", true) })
             }
         }
-
-        val request = Request.Builder()
-            .url(url)
-            .post(requestBody.toString().toRequestBody(JSON_MEDIA_TYPE))
-            .header("x-goog-api-key", currentApiKey)
-            .build()
-
-        return try {
-            restClient.newCall(request).execute().use { resp ->
-                val raw = resp.body?.string().orEmpty()
-                RestCallResult(isSuccess = resp.isSuccessful, httpCode = resp.code, body = raw)
-            }
-        } catch (_: IOException) {
-            RestCallResult(isSuccess = false, networkError = true)
-        }
+        return restClient.postToGemini(GeminiEndpoints.generateContent(model), currentApiKey, payload)
     }
 
     private data class FallbackParsedCandidate(
@@ -993,15 +1228,19 @@ class GeminiLiveSession(
     }
 
     companion object {
-        private const val LIVE_WS_ENDPOINT =
-            "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
-        private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        private const val MAX_RESUME_ATTEMPTS = 5
+        private const val MIN_NANOS_BEFORE_ACCEPT = 1_500_000_000L
+        private const val BACKUP_AFTER_MS = 6_000L
+        private const val STATUS_DOUBT_PENDING = "doubt_pending"
+        private const val KEY_REFUSED_MESSAGE =
+            "Ma clé ne marche plus, je ne peux pas t'aider pour le moment. Demande de l'aide pour la remettre."
+        private val TOOLS_WITHOUT_REPLY =
+            setOf(LiveProtocolParser.TOOL_PROPOSE_DRAFT, LiveProtocolParser.TOOL_FINISH_DRAFT)
         private val json = Json { ignoreUnknownKeys = true }
 
-        internal const val FALLBACK_SPEECH_THRESHOLD = 0.18f
         internal const val FALLBACK_SILENCE_STOP_MS = 1_400L
-        internal const val FALLBACK_MAX_UTTERANCE_MS = 15_000L
-        internal const val FALLBACK_MAX_AUDIO_BYTES = 16_000 * 2 * 16 // ~16s @ 16kHz 16-bit mono
+        internal const val FALLBACK_MAX_UTTERANCE_MS = 45_000L
+        internal const val FALLBACK_MAX_AUDIO_BYTES = 16_000 * 2 * 46 // ~46 s @ 16kHz 16-bit mono
         private const val MIN_FALLBACK_AUDIO_BYTES = 16_000 // ~0.5s @ 16kHz 16-bit mono
 
         internal fun shouldFlushFallbackUtterance(

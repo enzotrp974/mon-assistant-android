@@ -214,7 +214,7 @@ class AndroidKaraokeReader(
         }
 
         override fun onDone(utteranceId: String?) {
-            finishUtterance(utteranceId)
+            finishUtterance(utteranceId, completedNaturally = true)
         }
 
         @Deprecated("Deprecated in Java")
@@ -400,7 +400,7 @@ class AndroidKaraokeReader(
         }
     }
 
-    private fun finishUtterance(utteranceId: String?) {
+    private fun finishUtterance(utteranceId: String?, completedNaturally: Boolean = false) {
         var jobToCancel: Job? = null
         synchronized(lock) {
             if (utteranceId != null && utteranceId != activeUtteranceId) return
@@ -413,7 +413,8 @@ class AndroidKaraokeReader(
                 text = activeText,
                 language = activeLanguage,
                 highlightStart = -1,
-                highlightEnd = -1
+                highlightEnd = -1,
+                completedNaturally = completedNaturally
             )
         }
         jobToCancel?.cancel()

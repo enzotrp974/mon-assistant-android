@@ -67,8 +67,8 @@ class AssistantNotificationListener : NotificationListenerService() {
             NotificationSnippet(
                 packageName = pkg,
                 appLabel = resolveAppLabel(pkg),
-                sender = sender.take(MAX_SENDER_LENGTH),
-                text = body.take(MAX_TEXT_LENGTH),
+                sender = SecretMasking.mask(sender).take(MAX_SENDER_LENGTH),
+                text = SecretMasking.mask(body).take(MAX_TEXT_LENGTH),
                 timestampMs = sbn.postTime.takeIf { it > 0L } ?: System.currentTimeMillis()
             )
         )

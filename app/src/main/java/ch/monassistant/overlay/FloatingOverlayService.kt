@@ -46,6 +46,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
@@ -78,6 +79,7 @@ class FloatingOverlayService : Service() {
     private var expressRecorder: ExpressAudioRecorder? = null
     private var expressJob: Job? = null
     private var undoTimeoutJob: Job? = null
+    private var isReadingPastedText: Boolean = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -139,7 +141,7 @@ class FloatingOverlayService : Service() {
                         OverlayMode.EXPRESS_LISTENING,
                         OverlayMode.EXPRESS_PROCESSING,
                         OverlayMode.EXPRESS_UNDO -> {
-                            // Keep active Express flow or 5 s undo chip visible until it finishes or is canceled.
+                            // Keep active Express flow or the listen/undo chip visible until it finishes or is canceled.
                         }
                     }
                 }
@@ -436,7 +438,7 @@ class FloatingOverlayService : Service() {
 
         val client = MonAssistantRuntime.expressClient
         if (client == null) {
-            showTransientExpressMessage("Assistant non prêt", 1_800L)
+            showTransientExpressMessage("Je ne suis pas encore prêt", 1_800L)
             return
         }
 
@@ -475,18 +477,18 @@ class FloatingOverlayService : Service() {
                     validatedDraft = DraftMessage(
                         id = "express-${UUID.randomUUID()}",
                         body = cleanText,
-                        language = DraftLanguage.FRENCH,
+                        language = DraftLanguage.guess(cleanText),
                         targetPackage = snapshot.packageName
                     ),
                     context = snapshot,
                     profile = profile
                 )
-                showUndoChip()
+                showPastedChip(cleanText)
             }
             ch.monassistant.core.model.InsertionResult.COPIED_ONLY ->
-                showTransientExpressMessage("Copié dans le presse-papiers", 2_200L)
+                showTransientExpressMessage("Copié. Reste appuyé, puis Coller", 2_200L)
             ch.monassistant.core.model.InsertionResult.FAILED ->
-                showTransientExpressMessage("Collage impossible", 2_000L)
+                showTransientExpressMessage("Je n'ai pas pu le coller", 2_000L)
         }
     }
 
@@ -494,35 +496,81 @@ class FloatingOverlayService : Service() {
         val msg = error?.message?.lowercase().orEmpty()
         return when {
             msg.contains("clé") || msg.contains("401") || msg.contains("403") || msg.contains("api key") ->
-                "Clé API refusée"
+                "Ma clé ne marche plus"
             msg.contains("429") || msg.contains("quota") ->
-                "Limite Gemini atteinte"
-            else -> "Erreur réseau — réessaie"
+                "Attends une minute, puis réessaie"
+            else -> "Pas d'internet, réessaie"
         }
     }
 
-    private fun showUndoChip() {
+    /** Texte collé sans relecture : il peut l'écouter d'un geste, ou l'annuler. */
+    private fun showPastedChip(pastedText: String) {
         mode = OverlayMode.EXPRESS_UNDO
         val root = expressBarView ?: return
         root.findViewById<View>(R.id.express_active_container).visibility = View.GONE
-        val undoContainer = root.findViewById<View>(R.id.express_undo_container)
-        undoContainer.visibility = View.VISIBLE
-        undoContainer.setOnClickListener {
+        root.findViewById<View>(R.id.express_undo_container).visibility = View.VISIBLE
+        root.findViewById<TextView>(R.id.express_listen_text).text = LISTEN_LABEL
+
+        root.findViewById<View>(R.id.express_btn_listen).setOnClickListener { togglePastedReading(pastedText) }
+        root.findViewById<View>(R.id.express_undo_text).setOnClickListener {
             undoTimeoutJob?.cancel()
             undoTimeoutJob = null
+            stopPastedReading()
             serviceScope.launch {
                 val undone = MonAssistantRuntime.screenProvider().requestUndoLastInsert()
                 if (undone) {
                     finishExpressToBubbleOrHidden()
                 } else {
-                    showTransientExpressMessage("Annulation impossible", 1_600L)
+                    showTransientExpressMessage("Je n'ai pas pu annuler", 1_600L)
                 }
             }
         }
+        liftAbovePastedText(root)
+        closePastedChipAfter(PASTED_CHIP_DURATION_MS)
+    }
 
+    /** Le champ grandit avec le texte collé : la pastille remonte pour ne pas cacher ses premiers mots. */
+    private fun liftAbovePastedText(root: View) {
+        val params = expressBarParams ?: return
+        params.y = (params.y - dpToPx(PASTED_CHIP_LIFT_DP)).coerceAtLeast(0)
+        runCatching { windowManager.updateViewLayout(root, params) }
+    }
+
+    private fun togglePastedReading(text: String) {
+        val reader = MonAssistantRuntime.karaokeReader ?: return
+        val label = expressBarView?.findViewById<TextView>(R.id.express_listen_text) ?: return
+        if (isReadingPastedText) {
+            stopPastedReading()
+            label.text = LISTEN_LABEL
+            closePastedChipAfter(PASTED_CHIP_DURATION_MS)
+            return
+        }
+        isReadingPastedText = true
+        label.text = "Arrêter"
         undoTimeoutJob?.cancel()
         undoTimeoutJob = serviceScope.launch {
-            delay(UNDO_CHIP_DURATION_MS)
+            val rate = MonAssistantRuntime.memoryRepository?.getProfile()?.preferredSpeechRate
+                ?: UserProfile().preferredSpeechRate
+            reader.speak(text, DraftLanguage.guess(text), rate)
+            // Le bouton Annuler reste là pendant toute l'écoute, puis encore un moment.
+            reader.stateFlow.first { !it.isSpeaking }
+            isReadingPastedText = false
+            label.text = LISTEN_LABEL
+            delay(PASTED_CHIP_DURATION_MS)
+            finishExpressToBubbleOrHidden()
+        }
+    }
+
+    private fun stopPastedReading() {
+        if (!isReadingPastedText) return
+        isReadingPastedText = false
+        MonAssistantRuntime.karaokeReader?.stop()
+    }
+
+    private fun closePastedChipAfter(durationMs: Long) {
+        undoTimeoutJob?.cancel()
+        undoTimeoutJob = serviceScope.launch {
+            delay(durationMs)
             finishExpressToBubbleOrHidden()
         }
     }
@@ -555,6 +603,7 @@ class FloatingOverlayService : Service() {
     private fun cancelExpressSession(restoreForegroundType: Boolean = true) {
         undoTimeoutJob?.cancel()
         undoTimeoutJob = null
+        stopPastedReading()
         expressRecorder?.cancel()
         expressRecorder = null
         expressJob?.cancel()
@@ -632,7 +681,7 @@ class FloatingOverlayService : Service() {
         root.findViewById<ProgressBar>(R.id.express_progress).visibility = View.VISIBLE
         root.findViewById<View>(R.id.express_btn_expand).visibility = View.GONE
         root.findViewById<View>(R.id.express_btn_stop).visibility = View.GONE
-        root.findViewById<TextView>(R.id.express_status_text).text = "Correction en cours..."
+        root.findViewById<TextView>(R.id.express_status_text).text = "J'écris ton message..."
     }
 
     private fun updateExpressPulse(audioLevel: Float) {
@@ -801,7 +850,9 @@ class FloatingOverlayService : Service() {
         private const val EDGE_MARGIN_DP = 12
         private const val COMPOSE_BAR_CLEARANCE_DP = 78
         private const val EDGE_SNAP_DURATION_MS = 220L
-        private const val UNDO_CHIP_DURATION_MS = 5_000L
+        private const val PASTED_CHIP_DURATION_MS = 8_000L
+        private const val PASTED_CHIP_LIFT_DP = 48
+        private const val LISTEN_LABEL = "Écouter"
         private const val KEYBOARD_TOP_RATIO = 0.56f
 
         fun start(context: Context) {

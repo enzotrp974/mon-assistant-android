@@ -18,7 +18,7 @@ import kotlin.math.sqrt
 
 /**
  * Captures 16 kHz, 16-bit mono PCM audio via [AudioRecord] with RMS silence detection
- * (~1.8 s of silence after speech stops automatically, max 15 s) and clean cancellation.
+ * (~1.8 s of silence after speech stops automatically, max 60 s) and clean cancellation.
  */
 class ExpressAudioRecorder(
     private val context: Context
@@ -49,12 +49,16 @@ class ExpressAudioRecorder(
         private var firstSpeechMs: Long = -1L
         private var lastSpeechMs: Long = -1L
 
+        /** Niveau moyen de sa voix : un moteur ou une radio derrière lui reste bien en dessous. */
+        private var voiceLevel: Double = speechRmsThreshold
+
         fun onFrame(rms: Double, elapsedMs: Long): SilenceDecision {
             if (elapsedMs >= maxDurationMs) {
                 return SilenceDecision.STOP_MAX_DURATION
             }
 
-            if (rms >= speechRmsThreshold) {
+            if (rms >= maxOf(speechRmsThreshold, voiceLevel * BACKGROUND_NOISE_RATIO)) {
+                voiceLevel += (rms - voiceLevel) * VOICE_LEVEL_SMOOTHING
                 if (!hasDetectedSpeech) {
                     hasDetectedSpeech = true
                     firstSpeechMs = elapsedMs
@@ -214,9 +218,11 @@ class ExpressAudioRecorder(
         const val SAMPLE_RATE_HZ = 16_000
         private const val FRAME_SHORTS = 640 // 40 ms @ 16 kHz
         const val SPEECH_RMS_THRESHOLD = 420.0
+        private const val BACKGROUND_NOISE_RATIO = 0.3
+        private const val VOICE_LEVEL_SMOOTHING = 0.05
         const val SILENCE_AFTER_SPEECH_MS = 1_800L
         const val NO_SPEECH_TIMEOUT_MS = 8_000L
-        const val MAX_DURATION_MS = 15_000L
+        const val MAX_DURATION_MS = 60_000L
         const val MIN_SPEECH_DURATION_MS = 450L
 
         fun computeRms(samples: ShortArray, count: Int): Double {

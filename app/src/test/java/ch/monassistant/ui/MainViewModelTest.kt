@@ -11,12 +11,15 @@ import ch.monassistant.core.contracts.ScreenContextProvider
 import ch.monassistant.core.contracts.SecureKeyStore
 import ch.monassistant.core.model.ApiKeyValidationResult
 import ch.monassistant.core.model.AppContextKind
+import ch.monassistant.core.model.DraftCheck
+import ch.monassistant.core.model.DraftCheckStatus
 import ch.monassistant.core.model.DraftLanguage
 import ch.monassistant.core.model.DraftMessage
 import ch.monassistant.core.model.GeminiModelConfig
 import ch.monassistant.core.model.InsertionResult
 import ch.monassistant.core.model.KaraokeState
 import ch.monassistant.core.model.MemoryEntry
+import ch.monassistant.core.model.PermissionSnapshot
 import ch.monassistant.core.model.PinnedInsertionTarget
 import ch.monassistant.core.model.QuickRewriteAction
 import ch.monassistant.core.model.ScreenContextSnapshot
@@ -36,7 +39,10 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
@@ -154,7 +160,9 @@ class MainViewModelTest {
         assertTrue(karaokeReader.speakCalls.first().text.contains("Objet : Devis Immeuble Henry-Moussard"))
         assertEquals(0.92f, karaokeReader.speakCalls.first().rate, 0.001f)
         assertEquals(1, vm.uiState.value.recentDrafts.size)
-        assertTrue(liveSession.stoppedCount >= 1)
+        // Le micro ne doit jamais entendre la lecture, mais la conversation reste ouverte.
+        assertEquals(VoiceSessionState.PAUSED, liveSession.stateFlow.value)
+        assertEquals(ReviewPhase.READING, vm.uiState.value.reviewPhase)
     }
 
     @Test
@@ -298,7 +306,7 @@ class MainViewModelTest {
     }
 
     @Test
-    fun `modifyDraftByVoice restarts live session with current draft in context`() = runTest {
+    fun `modifyDraftByVoice opens a session on the displayed draft when none is alive`() = runTest {
         memoryRepo.seedProfile(
             UserProfile(enzoSetupCompleted = true, dadOnboardingCompleted = true)
         )
@@ -315,11 +323,16 @@ class MainViewModelTest {
         )
         liveSession.emitEvent(VoiceUiEvent.DraftProposed(draft))
         advanceUntilIdle()
+        vm.toggleKaraokePlayback() // « Arrêter » : la relecture à deux s'arrête aussi
+        advanceUntilIdle()
+        assertEquals(ReviewPhase.OFF, vm.uiState.value.reviewPhase)
 
         vm.modifyDraftByVoice()
-        advanceUntilIdle()
+        runCurrent()
 
-        assertEquals(AssistantScreenMode.CONVERSATION, vm.uiState.value.assistantMode)
+        assertEquals(AssistantScreenMode.DRAFT_REVIEW, vm.uiState.value.assistantMode)
+        assertEquals(ReviewPhase.LISTENING, vm.uiState.value.reviewPhase)
+        assertTrue(liveSession.lastStartedContext?.isReviewingDraft == true)
         assertEquals("Corps initial du message.", liveSession.lastStartedContext?.existingDraft)
         assertEquals("Objet initial", liveSession.lastStartedContext?.existingSubject)
     }
@@ -428,15 +441,17 @@ class MainViewModelTest {
         val draft = DraftMessage(id = "d-1", body = "Bonjour.", language = DraftLanguage.FRENCH)
         liveSession.emitEvent(VoiceUiEvent.DraftProposed(draft))
         advanceUntilIdle()
+        vm.toggleKaraokePlayback()
+        advanceUntilIdle()
         karaokeReader.speakCalls.clear()
 
         // Modify by voice starts a fresh Live session -> must reset isFallbackActive!
         vm.modifyDraftByVoice()
-        advanceUntilIdle()
+        runCurrent()
         assertFalse(vm.uiState.value.isFallbackActive)
 
         liveSession.emitEvent(VoiceUiEvent.TranscriptAssistant("D'accord, je modifie."))
-        advanceUntilIdle()
+        runCurrent()
         assertEquals(0, karaokeReader.speakCalls.size)
         assertEquals(VoiceSessionState.LISTENING, liveSession.stateFlow.value)
     }
@@ -598,6 +613,284 @@ class MainViewModelTest {
         assertEquals("v2.1.0", vm.uiState.value.updateCheckResult?.latestVersion)
     }
 
+    // --- Relecture à deux ---
+
+    private val mailContext = ScreenContextSnapshot(
+        packageName = "com.google.android.gm",
+        appLabel = "Gmail",
+        kind = AppContextKind.EMAIL_REPLY,
+        preKeyboardText = "Bonjour, pouvez-vous passer mardi ? Mme Rochat",
+        capturedAtMs = 1L
+    )
+
+    /** Amène l'écran au moment où l'assistant a lu le message, posé sa question, et écoute. */
+    private suspend fun TestScope.viewModelListeningTo(draft: DraftMessage): MainViewModel {
+        memoryRepo.seedProfile(UserProfile(enzoSetupCompleted = true, dadOnboardingCompleted = true))
+        val vm = createViewModel()
+        runCurrent()
+        vm.onLaunchIntent(LaunchIntents.MODE_LIVE_CONTEXT, autoStart = true, explicitSnapshot = mailContext)
+        runCurrent()
+        liveSession.emitEvent(VoiceUiEvent.DraftProposed(draft))
+        runCurrent()
+        karaokeReader.finish()
+        runCurrent()
+        karaokeReader.finish()
+        runCurrent()
+        return vm
+    }
+
+    private val simpleDraft = DraftMessage(id = "d1", subject = "Rendez-vous", body = "Bonjour, je passe mardi.")
+
+    @Test
+    fun `after reading it asks whether to change something then listens in the same conversation`() = runTest {
+        val vm = viewModelListeningTo(simpleDraft)
+
+        assertEquals(2, karaokeReader.speakCalls.size)
+        assertTrue(karaokeReader.speakCalls.last().text.contains("Tu veux changer quelque chose"))
+        assertEquals(ReviewPhase.LISTENING, vm.uiState.value.reviewPhase)
+        assertEquals(VoiceSessionState.LISTENING, liveSession.stateFlow.value)
+        assertEquals(1, liveSession.startCount)
+        assertEquals(AssistantScreenMode.DRAFT_REVIEW, vm.uiState.value.assistantMode)
+    }
+
+    @Test
+    fun `saying it is fine closes the mic and asks the screen to paste exactly once`() = runTest {
+        val vm = viewModelListeningTo(simpleDraft)
+
+        liveSession.emitEvent(VoiceUiEvent.DraftAccepted)
+        runCurrent()
+        assertEquals(ReviewPhase.PASTING, vm.uiState.value.reviewPhase)
+        assertEquals(VoiceSessionState.IDLE, liveSession.stateFlow.value)
+        assertTrue(karaokeReader.speakCalls.last().text.contains("C'est toi qui l'envoies"))
+        assertFalse(vm.uiState.value.shouldUseAcceptedDraft)
+
+        karaokeReader.finish()
+        runCurrent()
+        assertTrue(vm.uiState.value.shouldUseAcceptedDraft)
+        vm.consumeAcceptedDraft()
+        advanceUntilIdle()
+        assertFalse(vm.uiState.value.shouldUseAcceptedDraft)
+    }
+
+    @Test
+    fun `an acceptance heard while the message is being read is ignored`() = runTest {
+        memoryRepo.seedProfile(UserProfile(enzoSetupCompleted = true, dadOnboardingCompleted = true))
+        val vm = createViewModel()
+        runCurrent()
+        vm.startVoiceSession()
+        runCurrent()
+        liveSession.emitEvent(VoiceUiEvent.DraftProposed(simpleDraft))
+        runCurrent()
+        liveSession.emitEvent(VoiceUiEvent.DraftAccepted)
+        runCurrent()
+
+        assertEquals(ReviewPhase.READING, vm.uiState.value.reviewPhase)
+        assertFalse(vm.uiState.value.shouldUseAcceptedDraft)
+    }
+
+    @Test
+    fun `a spoken change keeps the subject and can be reverted`() = runTest {
+        val vm = viewModelListeningTo(simpleDraft)
+
+        liveSession.emitEvent(
+            VoiceUiEvent.DraftProposed(DraftMessage(id = "d2", body = "Bonjour, je passe mercredi."))
+        )
+        runCurrent()
+
+        assertEquals("Bonjour, je passe mercredi.", vm.uiState.value.currentDraft?.body)
+        assertEquals("Rendez-vous", vm.uiState.value.currentDraft?.subject)
+        assertEquals("d1", vm.uiState.value.previousDraftBeforeRewrite?.id)
+        assertEquals(ReviewPhase.READING, vm.uiState.value.reviewPhase)
+        assertEquals(1, liveSession.startCount)
+    }
+
+    @Test
+    fun `silence closes the mic but keeps the message on screen`() = runTest {
+        val vm = viewModelListeningTo(simpleDraft)
+
+        advanceTimeBy(10_000)
+        liveSession.emitEvent(VoiceUiEvent.TranscriptUser("Euh"))
+        advanceTimeBy(10_000)
+        runCurrent()
+        assertEquals(ReviewPhase.LISTENING, vm.uiState.value.reviewPhase)
+
+        advanceTimeBy(5_000)
+        runCurrent()
+        assertEquals(ReviewPhase.OFF, vm.uiState.value.reviewPhase)
+        assertEquals(VoiceSessionState.IDLE, liveSession.stateFlow.value)
+        assertEquals("d1", vm.uiState.value.currentDraft?.id)
+    }
+
+    @Test
+    fun `doubts and corrections are said aloud`() = runTest {
+        viewModelListeningTo(
+            simpleDraft.copy(
+                checks = listOf(
+                    DraftCheck("mardi 14 janvier", DraftCheckStatus.TO_CONFIRM, "le 14 janvier est un jeudi"),
+                    DraftCheck("rue de Carouge", DraftCheckStatus.CORRECTED)
+                )
+            )
+        )
+        val question = karaokeReader.speakCalls.last().text
+        assertTrue(question, question.contains("mardi 14 janvier, le 14 janvier est un jeudi."))
+        assertTrue(question, question.contains("J'ai corrigé rue de Carouge."))
+    }
+
+    @Test
+    fun `with a doubt it asks what to write and never suggests saying it is fine`() = runTest {
+        val vm = viewModelListeningTo(
+            simpleDraft.copy(checks = listOf(DraftCheck("mardi 14", DraftCheckStatus.TO_CONFIRM, "c'est un jeudi")))
+        )
+        assertTrue(karaokeReader.speakCalls.last().text.endsWith("Qu'est-ce que je mets ?"))
+
+        // Une session rouverte plus tard doit connaître ce doute, pas seulement le texte.
+        vm.stopVoiceSession()
+        vm.modifyDraftByVoice()
+        runCurrent()
+        assertEquals(listOf("mardi 14 : c'est un jeudi"), liveSession.lastStartedContext?.pendingDoubts)
+    }
+
+    @Test
+    fun `an error closes the microphone for good`() = runTest {
+        val vm = viewModelListeningTo(simpleDraft)
+        liveSession.emitEvent(VoiceUiEvent.SessionError("Pas de connexion"))
+        runCurrent()
+        liveSession.setPaused(false)
+        runCurrent()
+
+        assertEquals(VoiceSessionState.ERROR, vm.uiState.value.sessionState)
+        assertEquals("Pas de connexion", vm.uiState.value.insertionFeedback)
+        assertEquals(ReviewPhase.OFF, vm.uiState.value.reviewPhase)
+        assertTrue(liveSession.stoppedCount > 0)
+    }
+
+    @Test
+    fun `its question stays written until he answers`() = runTest {
+        val vm = viewModelListeningTo(simpleDraft)
+        assertEquals("", vm.uiState.value.lastAssistantMessage)
+        liveSession.emitEvent(VoiceUiEvent.TranscriptAssistant("Tu veux quelle heure ?"))
+        runCurrent()
+        assertEquals("Tu veux quelle heure ?", vm.uiState.value.lastAssistantMessage)
+        liveSession.emitEvent(VoiceUiEvent.TranscriptUser("Dix heures"))
+        runCurrent()
+        assertEquals("", vm.uiState.value.lastAssistantMessage)
+    }
+
+    @Test
+    fun `yesterday's mail cannot be pasted into another conversation`() = runTest {
+        val vm = viewModelListeningTo(simpleDraft)
+        val regie = PinnedInsertionTarget("com.google.android.gm", "body", windowFingerprint = "Régie")
+        val paulo = PinnedInsertionTarget("com.whatsapp", "entry", windowFingerprint = "Paulo")
+
+        vm.onLaunchIntent(LaunchIntents.MODE_LIVE_CONTEXT, false, mailContext, regie)
+        vm.loadDemoDraft()
+        vm.onLaunchIntent(LaunchIntents.MODE_LIVE_CONTEXT, false, mailContext, regie)
+        runCurrent()
+        assertTrue("même conversation : son message reste là", vm.uiState.value.currentDraft != null)
+
+        vm.onLaunchIntent(LaunchIntents.MODE_LIVE_CONTEXT, false, mailContext, paulo)
+        runCurrent()
+        assertEquals(null, vm.uiState.value.currentDraft)
+        assertTrue(vm.uiState.value.recentDrafts.any { it.id == "d1" })
+    }
+
+    @Test
+    fun `a dropped connection during reading reopens silently on the same draft`() = runTest {
+        memoryRepo.seedProfile(UserProfile(enzoSetupCompleted = true, dadOnboardingCompleted = true))
+        val vm = createViewModel()
+        runCurrent()
+        vm.startVoiceSession()
+        runCurrent()
+        liveSession.emitEvent(VoiceUiEvent.DraftProposed(simpleDraft))
+        runCurrent()
+        liveSession.fail()
+        liveSession.emitEvent(VoiceUiEvent.SessionError("coupure"))
+        runCurrent()
+        assertEquals(null, vm.uiState.value.sessionErrorMessage)
+
+        karaokeReader.finish()
+        runCurrent()
+        karaokeReader.finish()
+        runCurrent()
+        assertEquals(2, liveSession.startCount)
+        assertEquals("Bonjour, je passe mardi.", liveSession.lastStartedContext?.existingDraft)
+        assertEquals(ReviewPhase.LISTENING, vm.uiState.value.reviewPhase)
+    }
+
+    @Test
+    fun `muting during the reading closes the conversation`() = runTest {
+        memoryRepo.seedProfile(UserProfile(enzoSetupCompleted = true, dadOnboardingCompleted = true))
+        val vm = createViewModel()
+        runCurrent()
+        vm.startVoiceSession()
+        runCurrent()
+        liveSession.emitEvent(VoiceUiEvent.DraftProposed(simpleDraft))
+        runCurrent()
+        vm.toggleSound()
+        runCurrent()
+        assertEquals(ReviewPhase.OFF, vm.uiState.value.reviewPhase)
+        assertEquals(1, karaokeReader.speakCalls.size)
+        assertEquals(VoiceSessionState.IDLE, liveSession.stateFlow.value)
+    }
+
+    @Test
+    fun `pasting during the reading neither asks nor reopens the microphone`() = runTest {
+        memoryRepo.seedProfile(UserProfile(enzoSetupCompleted = true, dadOnboardingCompleted = true))
+        val vm = createViewModel()
+        runCurrent()
+        vm.startVoiceSession()
+        runCurrent()
+        liveSession.emitEvent(VoiceUiEvent.DraftProposed(simpleDraft))
+        runCurrent()
+        assertEquals(ReviewPhase.READING, vm.uiState.value.reviewPhase)
+        vm.scheduleBackgroundInsert()
+        karaokeReader.finish()
+        advanceUntilIdle()
+        assertEquals(1, karaokeReader.speakCalls.size)
+        assertEquals(ReviewPhase.OFF, vm.uiState.value.reviewPhase)
+        assertEquals(VoiceSessionState.IDLE, liveSession.stateFlow.value)
+    }
+
+    @Test
+    fun `opening an old message reads it without starting a conversation`() = runTest {
+        memoryRepo.seedProfile(UserProfile(enzoSetupCompleted = true, dadOnboardingCompleted = true))
+        val vm = createViewModel()
+        runCurrent()
+        vm.openRecentDraft(simpleDraft)
+        runCurrent()
+        karaokeReader.finish()
+        advanceUntilIdle()
+        assertEquals(1, karaokeReader.speakCalls.size)
+        assertEquals(0, liveSession.startCount)
+    }
+
+    @Test
+    fun `first launch introduces itself by voice once the mic is allowed`() = runTest {
+        memoryRepo.seedProfile(UserProfile(enzoSetupCompleted = true))
+        val vm = createViewModel()
+        runCurrent()
+        vm.refreshPermissions(PermissionSnapshot(hasMic = true))
+        vm.completeDadOnboarding("", "")
+        runCurrent()
+        assertEquals(1, liveSession.startCount)
+        assertTrue(liveSession.instructions.single().contains("comment il s'appelle"))
+    }
+
+    @Test
+    fun `received message can be read aloud only when replying`() = runTest {
+        memoryRepo.seedProfile(UserProfile(enzoSetupCompleted = true, dadOnboardingCompleted = true))
+        val vm = createViewModel()
+        runCurrent()
+        vm.readReceivedMessage()
+        assertEquals(0, liveSession.startCount)
+
+        vm.onLaunchIntent(LaunchIntents.MODE_LIVE_CONTEXT, autoStart = true, explicitSnapshot = mailContext)
+        runCurrent()
+        vm.readReceivedMessage()
+        assertEquals(1, liveSession.startCount)
+        assertEquals(1, liveSession.instructions.size)
+    }
+
     // --- Fakes ---
 
     private class FakeSecureKeyStore(initialKey: String = "") : SecureKeyStore {
@@ -690,6 +983,12 @@ class MainViewModelTest {
             _state.value = _state.value.copy(isSpeaking = false, highlightStart = -1, highlightEnd = -1)
         }
 
+        fun finish() {
+            _state.value = _state.value.copy(
+                isSpeaking = false, highlightStart = -1, highlightEnd = -1, completedNaturally = true
+            )
+        }
+
         override fun shutdown() {
             stop()
         }
@@ -755,6 +1054,11 @@ class MainViewModelTest {
         var lastStartedContext: ScreenContextSnapshot? = null
         var lastStartMuted: Boolean? = null
         var stoppedCount: Int = 0
+        var startCount: Int = 0
+
+        fun fail() {
+            _state.value = VoiceSessionState.ERROR
+        }
 
         override fun start(
             context: ScreenContextSnapshot,
@@ -762,13 +1066,20 @@ class MainViewModelTest {
             memories: List<MemoryEntry>,
             startMuted: Boolean
         ) {
+            startCount++
             lastStartedContext = context
             lastStartMuted = startMuted
             _isMuted.value = startMuted
             _state.value = VoiceSessionState.LISTENING
         }
 
+        val instructions = mutableListOf<String>()
+
         override fun sendTextTurn(text: String) = Unit
+
+        override fun sendInstruction(text: String) {
+            instructions += text
+        }
 
         override fun setMuted(muted: Boolean) {
             _isMuted.value = muted

@@ -37,6 +37,7 @@ sealed interface LiveServerEvent {
     data object TurnComplete : LiveServerEvent
     data class ToolCall(val calls: List<LiveFunctionCall>) : LiveServerEvent
     data class ToolCallCancellation(val ids: List<String>) : LiveServerEvent
+    data class SessionResumption(val handle: String) : LiveServerEvent
     data class GoAway(val timeLeft: String?) : LiveServerEvent
     data class ServerError(val message: String) : LiveServerEvent
 }
@@ -59,7 +60,9 @@ object LiveProtocolParser {
     fun buildSetupMessage(
         model: String,
         voiceName: String,
-        systemInstruction: String
+        systemInstruction: String,
+        withConversationTuning: Boolean = true,
+        resumptionHandle: String? = null
     ): String {
         val payload = buildJsonObject {
             put("setup", buildJsonObject {
@@ -86,9 +89,31 @@ object LiveProtocolParser {
                 put("inputAudioTranscription", buildJsonObject {})
                 put("outputAudioTranscription", buildJsonObject {})
                 put("tools", buildLiveToolsJsonArray())
+                if (withConversationTuning) {
+                    // Il cherche ses mots : on attend un vrai silence avant de lui répondre.
+                    put("realtimeInputConfig", buildJsonObject {
+                        put("automaticActivityDetection", buildJsonObject {
+                            put("endOfSpeechSensitivity", "END_SENSITIVITY_LOW")
+                            put("silenceDurationMs", END_OF_SPEECH_SILENCE_MS)
+                        })
+                    })
+                    put("contextWindowCompression", buildJsonObject {
+                        put("slidingWindow", buildJsonObject {})
+                    })
+                    put("sessionResumption", buildJsonObject {
+                        if (!resumptionHandle.isNullOrBlank()) put("handle", resumptionHandle)
+                    })
+                }
             })
         }
         return payload.toString()
+    }
+
+    /** À envoyer quand le micro se met en pause : la conversation reste ouverte sans flux audio. */
+    fun buildAudioStreamEnd(): String {
+        return buildJsonObject {
+            put("realtimeInput", buildJsonObject { put("audioStreamEnd", true) })
+        }.toString()
     }
 
     fun buildLiveToolsJsonArray(): JsonArray {
@@ -136,6 +161,36 @@ object LiveProtocolParser {
                     put("required", buildJsonArray {
                         add(JsonPrimitive("body"))
                         add(JsonPrimitive("language"))
+                    })
+                })
+            })
+            add(buildJsonObject {
+                put("name", TOOL_FINISH_DRAFT)
+                put(
+                    "description",
+                    "À appeler UNIQUEMENT quand l'utilisateur vient de dire, après la lecture du brouillon, que le message lui convient. Le téléphone colle alors le texte ; il n'est jamais envoyé."
+                )
+            })
+            add(buildJsonObject {
+                put("name", TOOL_SAVE_PROFILE)
+                put(
+                    "description",
+                    "Enregistre les informations personnelles que l'utilisateur vient de donner sur lui-même. Ne remplis que ce qu'il a dit."
+                )
+                put("parameters", buildJsonObject {
+                    put("type", "OBJECT")
+                    put("properties", buildJsonObject {
+                        listOf(
+                            "first_name" to "Son prénom.",
+                            "signature" to "Sa signature d'e-mail, telle qu'elle doit être écrite.",
+                            "phone" to "Son numéro de téléphone.",
+                            "address" to "Son adresse postale complète."
+                        ).forEach { (field, fieldDescription) ->
+                            put(field, buildJsonObject {
+                                put("type", "STRING")
+                                put("description", fieldDescription)
+                            })
+                        }
                     })
                 })
             })
@@ -341,6 +396,13 @@ object LiveProtocolParser {
             }
         }
 
+        root["sessionResumptionUpdate"]?.asObjectOrNull()?.let { update ->
+            val handle = update["newHandle"]?.asStringOrNull()
+            if (!handle.isNullOrBlank() && update["resumable"]?.asBooleanOrNull() != false) {
+                events += LiveServerEvent.SessionResumption(handle)
+            }
+        }
+
         root["goAway"]?.asObjectOrNull()?.let { goAwayObj ->
             events += LiveServerEvent.GoAway(goAwayObj["timeLeft"]?.asStringOrNull())
         }
@@ -354,6 +416,9 @@ object LiveProtocolParser {
     private fun JsonElement.asBooleanOrNull(): Boolean? = (this as? JsonPrimitive)?.booleanOrNull
 
     const val TOOL_PROPOSE_DRAFT = "propose_draft"
+    const val TOOL_FINISH_DRAFT = "finish_draft"
+    const val TOOL_SAVE_PROFILE = "save_profile"
+    const val END_OF_SPEECH_SILENCE_MS = 1_200
     const val TOOL_SEARCH_CONTACTS = "search_contacts"
     const val TOOL_SAVE_MEMORY = "save_memory"
 }

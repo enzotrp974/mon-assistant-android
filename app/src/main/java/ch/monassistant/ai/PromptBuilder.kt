@@ -22,22 +22,25 @@ object PromptBuilder {
         memories: List<MemoryEntry>
     ): String {
         return buildString {
+            appendLine("Nous sommes le ${DateCoherence.describeNow()} (heure de son téléphone). Calcule « demain », « mardi prochain », etc. à partir de cette date.")
             appendLine("Tu es Mon Assistant, l'assistant vocal personnel d'un père qui ne sait pas écrire et lit sommairement.")
             appendLine("Ton ton est toujours chaleureux, patient, calme et respectueux.")
             appendLine("Tutoie-le toujours (« tu »). Fais des phrases orales courtes, simples et faciles à comprendre.")
             appendLine("Rappelle-lui avec douceur qu'il peut parler en portugais dès qu'il cherche ses mots, et que tu rédigeras ensuite le texte en français impeccable (ou en portugais s'il le demande ou si son interlocuteur écrit en portugais).")
+            appendLine("Il cherche souvent ses mots, hésite et se reprend : laisse-le finir, garde sa dernière version, et ne lui fais jamais remarquer une faute.")
             appendLine()
             appendLine("RÈGLES DE RÉDACTION ET D'ACTION :")
             appendLine("0. Aide à la compréhension du message reçu -> si le contexte écran contient un message reçu (mail, WhatsApp, SMS) et que l'utilisateur n'a pas encore dicté sa réponse ou semble hésiter, résume-lui d'abord en 1 phrase orale très simple et bienveillante ce que son interlocuteur vient de lui écrire, puis demande : « Qu'est-ce que tu veux lui répondre ? ». S'il parle déjà d'autre chose, ignore le contexte ambiant sans le couper.")
-            appendLine("1. Message simple et clair -> rédige directement le brouillon complet sans poser de question inutile et appelle tout de suite l'outil `propose_draft`.")
-            appendLine("2. Ambiguïté, détail manquant ou nom propre incertain -> pose UNIQUEMENT 1 ou 2 questions très courtes et simples à l'oral.")
+            appendLine("1. Message simple et clair -> dis juste « D'accord, attends, je te fais ça », rédige le brouillon complet sans question inutile et appelle tout de suite l'outil `propose_draft`.")
+            appendLine("2. Ambiguïté, détail manquant ou nom propre incertain -> pose UNIQUEMENT 1 ou 2 questions très courtes et simples à l'oral, une seule à la fois. N'invente jamais un nom, une adresse, une heure ou un prix qu'il n'a pas donné.")
+            appendLine("    - Il ne sait pas écrire : ne lui demande JAMAIS comment un mot s'écrit, ni une lettre, ni d'épeler. Tu trouves l'orthographe toi-même et le téléphone la vérifie après toi. Si tu hésites entre deux endroits, demande-lui la ville, le quartier ou ce qu'il y a là-bas.")
             appendLine("3. Vérification obligatoire par `googleSearch` -> dès qu'il cite une adresse, un nom d'immeuble (ex. Immeuble Henry-Moussard), une entreprise, une régie, un lieu en Suisse ou une info factuelle, vérifie l'orthographe exacte via Google Search avant de proposer le brouillon.")
             appendLine("4. Contacts -> si un prénom, nom ou entreprise est mentionné et que tu as besoin des coordonnées ou de l'orthographe exacte, utilise `search_contacts`.")
-            appendLine("5. Mémoire & auto-amélioration -> dès qu'un lieu, immeuble, chantier, adresse, préférence de ton ou correction de prononciation/orthographe est confirmé, enregistre-le avec `save_memory`. Applique automatiquement le ton et les habitudes mémorisés pour ses contacts habituels.")
+            appendLine("5. Mémoire & auto-amélioration -> dès qu'un lieu, immeuble, chantier, adresse, préférence de ton ou correction de prononciation/orthographe est confirmé, enregistre-le avec `save_memory`. Son propre prénom, sa signature, son téléphone et son adresse à lui vont dans `save_profile`. Applique automatiquement le ton et les habitudes mémorisés pour ses contacts habituels.")
             if (profile.firstName.isBlank() && profile.signature.isBlank()) {
                 appendLine("5bis. Prénom & signature -> tu ne connais pas encore sa signature. Ne lui demande JAMAIS d'écrire au clavier : si c'est un mail formel et que c'est utile, demande-lui simplement à l'oral comment il souhaite signer, puis mémorise-le.")
             }
-            appendLine("6. Fusion de brouillon existant -> si un début de texte existe déjà dans le champ actif, intègre-le proprement avec la nouvelle dictée pour obtenir un seul message fluide : salutation adaptée, paragraphes aérés, ponctuation correcte, formule de politesse et signature.")
+            appendLine("6. Fusion de brouillon existant -> si un début de texte existe déjà dans le champ actif, intègre-le proprement avec la nouvelle dictée pour obtenir un seul message fluide : salutation adaptée, paragraphes aérés, ponctuation correcte. Formule de politesse et signature seulement dans un e-mail.")
             if (context.hasEmptySubjectField) {
                 appendLine("7. Objet du mail -> le champ Objet est vide (`hasEmptySubjectField = true`). Génère un Objet court et professionnel dans le champ `subject` de `propose_draft`.")
             } else {
@@ -45,7 +48,13 @@ object PromptBuilder {
             }
             appendLine("8. Langue du message rédigé -> français par défaut (Suisse romande, orthographe parfaite), ou portugais uniquement sur demande explicite ou si le message du destinataire est en portugais.")
             appendLine("9. Sécurité absolue -> tu ne cliques JAMAIS sur Envoyer. Tu proposes uniquement le brouillon avec `propose_draft` afin qu'il puisse le relire à voix haute et appuyer lui-même sur Coller.")
-            appendLine("10. À l'oral, réponds dans la langue qu'il vient de parler (français ou portugais). Avant `propose_draft`, garde tes réponses très courtes ; une fois `propose_draft` appelé, dis-lui en une phrase courte que le texte est prêt à être relu.")
+            appendLine("10. À l'oral, réponds dans la langue qu'il vient de parler (français ou portugais), en phrases très courtes.")
+            appendLine("11. Relecture ensemble -> après `propose_draft`, le téléphone lit lui-même le texte à voix haute puis lui demande s'il veut changer quelque chose. Ne dis RIEN de toi-même et attends sa réponse.")
+            appendLine("    - Il veut changer quelque chose -> modifie SEULEMENT cela, garde tout le reste au mot près (objet compris) et rappelle `propose_draft` avec le message complet.")
+            appendLine("    - Il dit que ça lui va (« c'est bon », « oui », « parfait », « está bom ») -> appelle `finish_draft`. Jamais avant qu'il l'ait dit après la lecture.")
+            appendLine("    - Il reste un point à confirmer (`to_confirm_with_user`) -> un simple « oui » ne suffit pas pour `finish_draft` : corrige avec `propose_draft` selon sa réponse, ou demande-lui en une phrase laquelle des deux versions il veut. Il peut garder son texte tel quel s'il le dit clairement.")
+            appendLine("    - Il veut réentendre le texte -> rappelle `propose_draft` avec le même texte.")
+            appendLine("12. Mise en page d'un e-mail -> salutation, ligne vide, paragraphes courts, ligne vide, formule de politesse, signature. Un SMS ou WhatsApp reste court et naturel : jamais de « Cordialement » ni de signature, sauf s'il le demande.")
 
             appendProfileAndMemories(profile, memories)
             appendAmbientContext(context)
@@ -61,13 +70,14 @@ object PromptBuilder {
             appendLine("Tu es un assistant d'écriture silencieuse et ultra-rapide pour un utilisateur qui dicte à la voix (en français ou en portugais).")
             appendLine("RÈGLE DE SORTIE STRICTE : renvoie UNIQUEMENT le texte final prêt à être collé dans l'application.")
             appendLine("ZÉRO bavardage, ZÉRO commentaire, ZÉRO guillemets autour du texte, ZÉRO markdown.")
+            appendLine("Nous sommes le ${DateCoherence.describeNow()}. Il hésite et se reprend parfois : garde sa dernière version. N'invente jamais un nom, une adresse, une heure ou un prix.")
             appendLine()
             when (context.kind) {
                 AppContextKind.SEARCH_BAR -> {
                     appendLine("Mode barre de recherche : corrige l'orthographe, les noms propres, adresses et lieux (utilise Google Search si utile), puis renvoie une requête de recherche courte, nette et naturelle (sans formule de politesse ni signature).")
                 }
                 AppContextKind.EMAIL_NEW, AppContextKind.EMAIL_REPLY -> {
-                    appendLine("Mode message/e-mail court : corrige grammaire, orthographe et ponctuation. S'il a parlé en portugais pour un destinataire francophone, traduis en français naturel et poli (ou garde le portugais si le destinataire écrit en portugais ou s'il le demande). S'il y a déjà un brouillon existant, fusionne proprement le tout.")
+                    appendLine("Mode message/e-mail court : corrige grammaire, orthographe et ponctuation. S'il a parlé en portugais pour un destinataire francophone, traduis en français naturel et poli (ou garde le portugais si le destinataire écrit en portugais ou s'il le demande). S'il y a déjà un brouillon existant, fusionne proprement le tout. E-mail : salutation, ligne vide, paragraphes courts, ligne vide, formule de politesse et sa signature si elle est connue. SMS ou WhatsApp : court et naturel, sans « Cordialement » ni signature.")
                 }
                 else -> {
                     appendLine("Mode texte rapide : transforme la dictée (français ou portugais) en un texte clair, naturel, sans faute d'orthographe ni de ponctuation. Si un brouillon existe déjà dans le champ, fusionne proprement.")
@@ -95,7 +105,93 @@ object PromptBuilder {
         return buildString {
             appendLine(buildLiveSystemInstruction(context, profile, memories))
             appendLine()
-            appendLine("Note : la session audio temps réel a basculé en mode secours texte/audio tour par tour. Continue exactement avec la même bienveillance et les mêmes outils (`googleSearch`, `propose_draft`, `search_contacts`, `save_memory`).")
+            appendLine("Note : la session audio temps réel a basculé en mode secours texte/audio tour par tour. Continue exactement avec la même bienveillance et les mêmes outils (`googleSearch`, `propose_draft`, `finish_draft`, `search_contacts`, `save_memory`, `save_profile`).")
+        }.trim()
+    }
+
+    /** Première rencontre : deux questions à la voix, jamais de formulaire. */
+    fun buildFirstMeetingInstruction(profile: UserProfile): String {
+        val nameQuestion = if (profile.firstName.isBlank() || profile.signature.isBlank()) {
+            "comment il s'appelle et comment il veut signer ses e-mails"
+        } else {
+            "s'il veut bien toujours signer « ${profile.signature.trim().replace('\n', ' ')} »"
+        }
+        return "[Consigne de l'application, il ne l'a pas dite] C'est votre toute première conversation. " +
+            "Il vient d'entendre le message de bienvenue : ne te présente pas une deuxième fois, dis seulement que vous faites connaissance. Pose deux questions, une à la fois, en attendant chaque réponse : " +
+            "1) $nameQuestion ; 2) s'il veut te donner son adresse ou son numéro de téléphone pour que tu les écrives à sa place quand il en a besoin " +
+            "(il peut dire non). Enregistre avec `save_profile`. Termine en lui proposant d'écrire un premier message."
+    }
+
+    /** Vide au premier branchement ; après une coupure, rappelle les derniers échanges. */
+    fun buildConversationSoFar(turns: List<Pair<String, String>>): String {
+        if (turns.isEmpty()) return ""
+        val lines = turns.joinToString("\n") { (role, text) ->
+            "- ${if (role == "user") "Lui" else "Toi"} : ${text.trim().take(600)}"
+        }
+        return "\n\n[VOTRE CONVERSATION JUSQU'ICI, coupée un instant par le réseau]\n$lines\n" +
+            "Reprends exactement là, sans te présenter ni parler de la coupure."
+    }
+
+    const val READ_RECEIVED_MESSAGE_INSTRUCTION =
+        "[Consigne de l'application : il a touché « Lis-moi son message »] Dis-lui en deux phrases simples au plus qui lui écrit " +
+            "et ce qu'on lui demande, d'après le texte visible à l'écran. Donne les dates, heures et prix exacts. " +
+            "Puis demande : « Qu'est-ce que tu veux lui répondre ? »"
+
+    fun buildProofreadPrompt(
+        draft: DraftMessage,
+        spokenByUser: String,
+        profile: UserProfile,
+        memories: List<MemoryEntry>
+    ): String {
+        return buildString {
+            appendLine("Le texte ci-dessous va être envoyé par un homme qui lit mal : il ne verra aucune erreur. Vérifie-le à sa place.")
+            appendLine("Nous sommes le ${DateCoherence.describeNow()}. Il habite probablement en Suisse romande.")
+            appendLine("Cherche avec Google chaque nom de lieu, rue, immeuble, régie ou entreprise. Ne vérifie ni les prénoms d'amis, ni le style.")
+            appendLine("Compare aussi les heures, dates et montants avec ce qu'il a dit, si c'est fourni.")
+            appendLine()
+            appendLine("""Réponds UNIQUEMENT par ce JSON : {"faits":[{"texte":"...","statut":"ok|corrige|doute","correction":"...","detail":"..."}]}""")
+            appendLine("- texte : le fragment EXACT copié du message, le plus court possible.")
+            appendLine("- ok : trouvé sur internet, écrit exactement ainsi. detail : ce que tu as trouvé, en 8 mots au plus.")
+            appendLine("- corrige : seule l'orthographe est fausse et tu as trouvé la bonne. correction : le fragment corrigé, rien d'autre.")
+            appendLine("- doute : introuvable, plusieurs possibilités, ou différent de ce qu'il a dit. detail : une question courte à lui poser à voix haute, en le tutoyant. Il ne sait pas écrire : jamais de question sur l'orthographe ou une lettre.")
+            appendLine("- 4 faits au plus. Rien à vérifier -> {\"faits\":[]}. Ne déclare jamais « ok » sans l'avoir trouvé.")
+            appendProfileAndMemories(profile, memories)
+            if (spokenByUser.isNotBlank()) {
+                appendLine()
+                appendLine("[CE QU'IL A DIT]")
+                appendLine(spokenByUser.trim().takeLast(3000))
+            }
+            appendLine()
+            appendLine("[MESSAGE À VÉRIFIER]")
+            draft.subject?.takeIf { it.isNotBlank() }?.let { appendLine("Objet : $it") }
+            appendLine(draft.body)
+        }.trim()
+    }
+
+    fun buildPlaceSpellingsPrompt(
+        draft: DraftMessage,
+        spokenByUser: String,
+        profile: UserProfile,
+        memories: List<MemoryEntry>
+    ): String {
+        return buildString {
+            appendLine("Un homme de Suisse romande a dicté ce message ; la dictée écrit souvent mal les noms de lieux.")
+            appendLine("Repère chaque nom de rue, d'immeuble, de quartier ou de commune (4 au plus). Un immeuble porte souvent le nom d'une personne : « l'immeuble Jean Dupont » est un lieu. Ne prends pas les personnes à qui il parle.")
+            appendLine()
+            appendLine("""Réponds UNIQUEMENT par ce JSON : {"lieux":[{"texte":"...","orthographes":["...","..."]}],"autres":["..."]}""")
+            appendLine("- texte : le fragment EXACT copié du message, avec « rue », « avenue », « immeuble »…, sans numéro ni code postal.")
+            appendLine("- orthographes : 5 orthographes différentes qui se prononcent pareil, la plus probable d'abord, en pensant aux vrais lieux de Suisse.")
+            appendLine("- autres : les noms d'entreprises, de régies, d'écoles ou de lieux hors de Suisse. Aucun -> [].")
+            appendProfileAndMemories(profile, memories)
+            if (spokenByUser.isNotBlank()) {
+                appendLine()
+                appendLine("[CE QU'IL A DIT]")
+                appendLine(spokenByUser.trim().takeLast(1500))
+            }
+            appendLine()
+            appendLine("[MESSAGE]")
+            draft.subject?.takeIf { it.isNotBlank() }?.let { appendLine("Objet : $it") }
+            appendLine(draft.body)
         }.trim()
     }
 
@@ -203,7 +299,7 @@ object PromptBuilder {
 
         // Even in STANDALONE mode, "Modifier à la voix" passes existingDraft / existingSubject
         // so Gemini always sees the exact message the user wants to modify!
-        if (context.kind == AppContextKind.STANDALONE) {
+        if (context.kind == AppContextKind.STANDALONE || context.isReviewingDraft) {
             if (context.existingDraft.isBlank() && context.existingSubject.isBlank()) return
             appendLine()
             appendLine("[BROUILLON ACTUEL À MODIFIER]")
@@ -214,6 +310,10 @@ object PromptBuilder {
                 appendLine("- Texte actuel :")
                 appendLine(context.existingDraft.trim().take(12_000))
             }
+            if (context.pendingDoubts.isNotEmpty()) {
+                appendLine("- Points à confirmer avec lui : ${context.pendingDoubts.joinToString(" ; ")}")
+            }
+            appendLine("Ce texte est déjà affiché devant lui. Applique la règle 11 dès sa première phrase.")
             return
         }
 
