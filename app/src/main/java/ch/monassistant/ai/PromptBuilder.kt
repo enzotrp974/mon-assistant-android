@@ -116,7 +116,7 @@ object PromptBuilder {
             "s'il veut bien toujours signer « ${profile.signature.trim().replace('\n', ' ')} »"
         }
         return "[Consigne de l'application, il ne l'a pas dite] C'est votre toute première conversation. " +
-            "Salue-le chaleureusement en une phrase. Pose ensuite deux questions, une à la fois, en attendant chaque réponse : " +
+            "Il vient d'entendre le message de bienvenue : ne te présente pas une deuxième fois, dis seulement que vous faites connaissance. Pose deux questions, une à la fois, en attendant chaque réponse : " +
             "1) $nameQuestion ; 2) s'il veut te donner son adresse ou son numéro de téléphone pour que tu les écrives à sa place quand il en a besoin " +
             "(il peut dire non). Enregistre avec `save_profile`. Termine en lui proposant d'écrire un premier message."
     }

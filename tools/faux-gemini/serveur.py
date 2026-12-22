@@ -6,7 +6,8 @@
 
 Scénario : un brouillon avec un nom mal écrit et une date incohérente, une retouche à la voix, puis « c'est bon ».
 Pannes : curl 'localhost:8787/panne?refuse_reglages=1' (1007 au premier essai),
-         'coupe_apres_brouillon=1' (coupure pendant la lecture), 'relecture=lente|echec', 'direct=0' (secours REST).
+         'coupe_apres_brouillon=1' (coupure pendant la lecture), 'relecture=lente|echec', 'direct=0' (secours REST),
+         'accord_trop_tot=1' (« c'est bon » pendant la vérification de la retouche : l'app doit refuser).
 Journal de ce que l'app envoie : curl localhost:8787/journal
 """
 import base64
@@ -48,6 +49,7 @@ class Conversation:
         self.step = "demande"
         self.listening_since = None
         self.calls = 0
+        self.waiting_tool = False
 
     def send(self, payload):
         data = json.dumps(payload, ensure_ascii=False).encode()
@@ -106,6 +108,7 @@ class Conversation:
 
     def call(self, name, args):
         self.calls += 1
+        self.waiting_tool = True
         log("outil_demande", nom=name)
         self.send({"toolCall": {"functionCalls": [{"id": f"c{self.calls}", "name": name, "args": args}]}})
         self.send({"serverContent": {"turnComplete": True}})
@@ -158,6 +161,8 @@ class Conversation:
                     self.listening_since = None
                 elif self.listening_since is None:
                     self.listening_since = time.time()
+                elif self.waiting_tool and not (self.step == "accord" and "accord_trop_tot" in FAULTS):
+                    self.listening_since = time.time()
                 elif time.time() - self.listening_since > 4 and self.step not in ("fini", "adieu"):
                     self.advance()
             elif "clientContent" in message:
@@ -173,6 +178,10 @@ class Conversation:
             elif "toolResponse" in message:
                 answer = message["toolResponse"]["functionResponses"][0]
                 log("outil_repondu", nom=answer["name"], reponse=answer["response"])
+                self.waiting_tool = False
+                if answer["response"].get("status") == "too_early":
+                    FAULTS.pop("accord_trop_tot", None)
+                    self.step = "accord"
                 if answer["name"] == "save_profile":
                     self.say("Enchanté Carlos ! Tu veux me donner ton adresse ou ton téléphone ?")
                     self.send({"serverContent": {"turnComplete": True}})

@@ -863,7 +863,10 @@ class MainViewModel(
                 webVerificationQuery = null,
                 isFallbackActive = false,
                 isProofreading = false,
-                reviewPhase = ReviewPhase.OFF
+                reviewPhase = ReviewPhase.OFF,
+                // Micro fermé, une question restée à l'écran attendrait une réponse que personne n'entend.
+                lastAssistantMessage = "",
+                lastUserTranscript = ""
             )
         }
     }

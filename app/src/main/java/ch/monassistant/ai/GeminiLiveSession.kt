@@ -104,6 +104,8 @@ class GeminiLiveSession(
     /** Dernier brouillon montré : sans lui, il n'y a rien à valider. */
     @Volatile
     private var reviewableDraft = false
+    @Volatile
+    private var draftShownAtNanos = 0L
 
     @Volatile
     private var restTools = RestTools.SEARCH_WITH_SERVER_FLAG
@@ -596,6 +598,7 @@ class GeminiLiveSession(
 
         runCatching { memoryRepository.saveRecentDraft(draft) }
         reviewableDraft = true
+        draftShownAtNanos = System.nanoTime()
         emitEvent(VoiceUiEvent.DraftProposed(draft))
 
         return buildJsonObject {
@@ -641,9 +644,13 @@ class GeminiLiveSession(
         }
     }
 
-    /** Pendant la lecture, le micro est en pause : une validation à ce moment-là ne vient pas de lui. */
+    /**
+     * Pendant la lecture, le micro est en pause : une validation à ce moment-là ne vient pas de lui.
+     * Juste après l'affichage, elle répond à la version d'avant : il n'a pas encore entendu celle-ci.
+     */
     private fun handleFinishDraftTool(): JsonObject {
-        val accepted = reviewableDraft && !paused.get() && proofreadingCount.get() == 0
+        val isJustShown = System.nanoTime() - draftShownAtNanos < MIN_NANOS_BEFORE_ACCEPT
+        val accepted = reviewableDraft && !paused.get() && proofreadingCount.get() == 0 && !isJustShown
         if (accepted) emitEvent(VoiceUiEvent.DraftAccepted)
         return buildJsonObject {
             put("status", if (accepted) "accepted" else "too_early")
@@ -1150,6 +1157,7 @@ class GeminiLiveSession(
 
     companion object {
         private const val MAX_RESUME_ATTEMPTS = 5
+        private const val MIN_NANOS_BEFORE_ACCEPT = 1_500_000_000L
         private const val KEY_REFUSED_MESSAGE =
             "Ma clé ne marche plus, je ne peux pas t'aider pour le moment. Demande de l'aide pour la remettre."
         private val TOOLS_WITHOUT_REPLY =
@@ -1159,8 +1167,8 @@ class GeminiLiveSession(
 
         internal const val FALLBACK_SPEECH_THRESHOLD = 0.18f
         internal const val FALLBACK_SILENCE_STOP_MS = 1_400L
-        internal const val FALLBACK_MAX_UTTERANCE_MS = 15_000L
-        internal const val FALLBACK_MAX_AUDIO_BYTES = 16_000 * 2 * 16 // ~16s @ 16kHz 16-bit mono
+        internal const val FALLBACK_MAX_UTTERANCE_MS = 45_000L
+        internal const val FALLBACK_MAX_AUDIO_BYTES = 16_000 * 2 * 46 // ~46 s @ 16kHz 16-bit mono
         private const val MIN_FALLBACK_AUDIO_BYTES = 16_000 // ~0.5s @ 16kHz 16-bit mono
 
         internal fun shouldFlushFallbackUtterance(

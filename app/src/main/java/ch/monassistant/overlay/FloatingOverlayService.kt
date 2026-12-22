@@ -525,7 +525,15 @@ class FloatingOverlayService : Service() {
                 }
             }
         }
+        liftAbovePastedText(root)
         closePastedChipAfter(PASTED_CHIP_DURATION_MS)
+    }
+
+    /** Le champ grandit avec le texte collé : la pastille remonte pour ne pas cacher ses premiers mots. */
+    private fun liftAbovePastedText(root: View) {
+        val params = expressBarParams ?: return
+        params.y = (params.y - dpToPx(PASTED_CHIP_LIFT_DP)).coerceAtLeast(0)
+        runCatching { windowManager.updateViewLayout(root, params) }
     }
 
     private fun togglePastedReading(text: String) {
@@ -843,6 +851,7 @@ class FloatingOverlayService : Service() {
         private const val COMPOSE_BAR_CLEARANCE_DP = 78
         private const val EDGE_SNAP_DURATION_MS = 220L
         private const val PASTED_CHIP_DURATION_MS = 8_000L
+        private const val PASTED_CHIP_LIFT_DP = 48
         private const val LISTEN_LABEL = "Écouter"
         private const val KEYBOARD_TOP_RATIO = 0.56f
 

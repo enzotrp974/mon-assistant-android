@@ -31,12 +31,15 @@ import ch.monassistant.core.model.DraftCheck
 import ch.monassistant.core.model.DraftCheckStatus
 import ch.monassistant.core.model.VoiceSessionState
 import ch.monassistant.ui.MainUiState
+import ch.monassistant.ui.ReviewPhase
 import ch.monassistant.ui.theme.MonAssistantColors
 
-/** Micro ouvert sous le message : ce qu'il peut dire, puis ce que l'assistant a compris. */
+/** Sous le message, pendant la question puis micro ouvert : ce qu'il peut dire, puis ce que l'assistant a compris. */
 @Composable
 internal fun ReviewListeningPanel(state: MainUiState, modifier: Modifier = Modifier) {
+    val isAsking = state.reviewPhase == ReviewPhase.ASKING
     val headline = when {
+        isAsking -> "C'est bon pour toi ?"
         state.isProofreading -> "Je vérifie les noms..."
         state.sessionState == VoiceSessionState.CONNECTING -> "Une seconde..."
         state.sessionState == VoiceSessionState.THINKING -> "D'accord, je change ça..."
@@ -44,10 +47,13 @@ internal fun ReviewListeningPanel(state: MainUiState, modifier: Modifier = Modif
         else -> "Je t'écoute"
     }
     val isListening = state.sessionState == VoiceSessionState.LISTENING
+    val doubt = state.currentDraft?.checks?.firstOrNull { it.status == DraftCheckStatus.TO_CONFIRM }
+        ?.let { check -> "À vérifier : ${check.detail.ifBlank { check.label }}" }
     val detail = when {
+        isAsking -> doubt ?: "Dis « c'est bon », ou ce que tu veux changer."
         state.sessionState == VoiceSessionState.SPEAKING && state.lastAssistantMessage.isNotBlank() ->
             state.lastAssistantMessage
-        isListening && state.lastUserTranscript.isBlank() -> "Dis « c'est bon », ou ce que tu veux changer."
+        isListening && state.lastUserTranscript.isBlank() -> doubt ?: "Dis « c'est bon », ou ce que tu veux changer."
         state.lastUserTranscript.isNotBlank() -> "« ${state.lastUserTranscript} »"
         else -> null
     }

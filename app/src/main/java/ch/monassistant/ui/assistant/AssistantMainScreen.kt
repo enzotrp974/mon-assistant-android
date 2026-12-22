@@ -678,7 +678,6 @@ private fun DraftReviewContent(
                 Text(
                     text = when {
                         isReading -> "Je lis · ${draft.language.displayName}"
-                        state.reviewPhase == ReviewPhase.ASKING -> "C'est bon pour toi ?"
                         state.reviewPhase == ReviewPhase.PASTING -> "Parfait !"
                         else -> "Message prêt · ${draft.language.displayName}"
                     },
@@ -763,7 +762,7 @@ private fun DraftReviewContent(
             }
 
             if (isGuided) {
-                if (isListening) ReviewListeningPanel(state)
+                if (isListening || state.reviewPhase == ReviewPhase.ASKING) ReviewListeningPanel(state)
                 AssistantButton(
                     text = if (canInsert) "C'est bon · Coller" else "C'est bon · Copier",
                     onClick = if (canInsert) onInsertDraft else onCopyBody,
