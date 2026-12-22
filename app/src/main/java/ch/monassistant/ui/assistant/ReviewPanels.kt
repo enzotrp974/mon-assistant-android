@@ -39,7 +39,7 @@ import ch.monassistant.ui.theme.MonAssistantColors
 internal fun ReviewListeningPanel(state: MainUiState, modifier: Modifier = Modifier, isCompact: Boolean = false) {
     val isAsking = state.reviewPhase == ReviewPhase.ASKING
     val doubt = state.currentDraft?.checks?.firstOrNull { it.status == DraftCheckStatus.TO_CONFIRM }
-        ?.let { check -> "À vérifier : ${check.detail.ifBlank { check.label }}" }
+        ?.let { check -> listOf(check.label, check.detail).filter { it.isNotBlank() }.joinToString(" : ") }
     val headline = when {
         isAsking && doubt != null -> "Qu'est-ce que je mets ?"
         isAsking -> "C'est bon pour toi ?"

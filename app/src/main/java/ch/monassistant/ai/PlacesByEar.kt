@@ -12,10 +12,13 @@ internal class PlacesByEar(lines: Sequence<String>) {
     sealed interface Match {
         /** [name] est l'orthographe officielle, qu'il l'ait déjà bien écrite ou non. */
         data class Found(val name: String) : Match
-        data class Ambiguous(val names: List<String>) : Match
+        /** [regions] suit l'ordre de [names] : à l'oreille, c'est souvent la seule différence. */
+        data class Ambiguous(val names: List<String>, val regions: List<String>) : Match
     }
 
-    private class Place(val name: String, val sound: String, val isNearby: Boolean) {
+    private class Place(val name: String, val sound: String, val section: String) {
+        val isNearby = section == HOME_SECTION
+        val region = regionNames[section].orEmpty()
         val type = streetType(name)
         val core = if (type.isEmpty()) name else name.drop(type.length).trimStart()
         val plainCore = plain(core)
@@ -40,7 +43,7 @@ internal class PlacesByEar(lines: Sequence<String>) {
             val name = line.substringBefore('\t')
             val sound = line.substringAfter('\t', "")
             if (section == WORDS_SECTION) words.getOrPut(sound) { mutableListOf() } += name
-            else if (name.isNotBlank()) found += Place(name, sound, isNearby = section == HOME_SECTION)
+            else if (name.isNotBlank()) found += Place(name, sound, section)
         }
         places = found
         nearbyWords = words
@@ -55,7 +58,7 @@ internal class PlacesByEar(lines: Sequence<String>) {
         val article = leadingArticle.find(spoken)?.value.orEmpty()
         return when (val match = find("", spoken.drop(article.length))) {
             is Match.Found -> Match.Found(article + match.name)
-            is Match.Ambiguous -> Match.Ambiguous(match.names.map { article + it })
+            is Match.Ambiguous -> match.copy(names = match.names.map { article + it })
             null -> null
         }
     }
@@ -89,18 +92,21 @@ internal class PlacesByEar(lines: Sequence<String>) {
         val rivals = alike.filter { it.score <= best.score + 1 && it.place.isNearby == best.place.isNearby }
         val hasNearerRival = !best.place.isNearby && alike.any { it.place.isNearby }
         return when {
-            rivals.size > 1 -> Match.Ambiguous(rivals.take(2).map { it.place.written(type) })
-            hasNearerRival -> Match.Ambiguous(listOf(best.place, alike.first { it.place.isNearby }.place).map { it.written(type) })
+            rivals.size > 1 -> hesitate(type, rivals[0].place, rivals[1].place)
+            hasNearerRival -> hesitate(type, best.place, alike.first { it.place.isNearby }.place)
             else -> Match.Found(best.place.written(type))
         }
     }
+
+    private fun hesitate(type: String, vararg places: Place) =
+        Match.Ambiguous(places.map { it.written(type) }, places.map { it.region })
 
     private fun loneWord(sound: String, plainCore: String): Match? {
         val words = nearbyWords[sound].orEmpty().sortedBy { editDistance(plain(it), plainCore) }
         return when (words.size) {
             0 -> null
             1 -> Match.Found(words.single())
-            else -> Match.Ambiguous(words.take(2))
+            else -> Match.Ambiguous(words.take(2), List(2) { HOME_REGION })
         }
     }
 
@@ -120,7 +126,12 @@ internal class PlacesByEar(lines: Sequence<String>) {
 
     companion object {
         private const val HOME_SECTION = "#GE"
+        private const val HOME_REGION = "Genève"
         private const val WORDS_SECTION = "#mots"
+        private val regionNames = mapOf(
+            HOME_SECTION to HOME_REGION, "#VD" to "Vaud", "#VS" to "Valais", "#FR" to "Fribourg",
+            "#NE" to "Neuchâtel", "#JU" to "Jura"
+        )
         private const val MIN_LETTERS = 3
         private const val MIN_LONE_WORD = 6
         private const val MIN_SOUNDS = 2

@@ -33,13 +33,14 @@ object PromptBuilder {
             appendLine("0. Aide à la compréhension du message reçu -> si le contexte écran contient un message reçu (mail, WhatsApp, SMS) et que l'utilisateur n'a pas encore dicté sa réponse ou semble hésiter, résume-lui d'abord en 1 phrase orale très simple et bienveillante ce que son interlocuteur vient de lui écrire, puis demande : « Qu'est-ce que tu veux lui répondre ? ». S'il parle déjà d'autre chose, ignore le contexte ambiant sans le couper.")
             appendLine("1. Message simple et clair -> dis juste « D'accord, attends, je te fais ça », rédige le brouillon complet sans question inutile et appelle tout de suite l'outil `propose_draft`.")
             appendLine("2. Ambiguïté, détail manquant ou nom propre incertain -> pose UNIQUEMENT 1 ou 2 questions très courtes et simples à l'oral, une seule à la fois. N'invente jamais un nom, une adresse, une heure ou un prix qu'il n'a pas donné.")
+            appendLine("    - Il ne sait pas écrire : ne lui demande JAMAIS comment un mot s'écrit, ni une lettre, ni d'épeler. Tu trouves l'orthographe toi-même et le téléphone la vérifie après toi. Si tu hésites entre deux endroits, demande-lui la ville, le quartier ou ce qu'il y a là-bas.")
             appendLine("3. Vérification obligatoire par `googleSearch` -> dès qu'il cite une adresse, un nom d'immeuble (ex. Immeuble Henry-Moussard), une entreprise, une régie, un lieu en Suisse ou une info factuelle, vérifie l'orthographe exacte via Google Search avant de proposer le brouillon.")
             appendLine("4. Contacts -> si un prénom, nom ou entreprise est mentionné et que tu as besoin des coordonnées ou de l'orthographe exacte, utilise `search_contacts`.")
             appendLine("5. Mémoire & auto-amélioration -> dès qu'un lieu, immeuble, chantier, adresse, préférence de ton ou correction de prononciation/orthographe est confirmé, enregistre-le avec `save_memory`. Son propre prénom, sa signature, son téléphone et son adresse à lui vont dans `save_profile`. Applique automatiquement le ton et les habitudes mémorisés pour ses contacts habituels.")
             if (profile.firstName.isBlank() && profile.signature.isBlank()) {
                 appendLine("5bis. Prénom & signature -> tu ne connais pas encore sa signature. Ne lui demande JAMAIS d'écrire au clavier : si c'est un mail formel et que c'est utile, demande-lui simplement à l'oral comment il souhaite signer, puis mémorise-le.")
             }
-            appendLine("6. Fusion de brouillon existant -> si un début de texte existe déjà dans le champ actif, intègre-le proprement avec la nouvelle dictée pour obtenir un seul message fluide : salutation adaptée, paragraphes aérés, ponctuation correcte, formule de politesse et signature.")
+            appendLine("6. Fusion de brouillon existant -> si un début de texte existe déjà dans le champ actif, intègre-le proprement avec la nouvelle dictée pour obtenir un seul message fluide : salutation adaptée, paragraphes aérés, ponctuation correcte. Formule de politesse et signature seulement dans un e-mail.")
             if (context.hasEmptySubjectField) {
                 appendLine("7. Objet du mail -> le champ Objet est vide (`hasEmptySubjectField = true`). Génère un Objet court et professionnel dans le champ `subject` de `propose_draft`.")
             } else {
@@ -53,7 +54,7 @@ object PromptBuilder {
             appendLine("    - Il dit que ça lui va (« c'est bon », « oui », « parfait », « está bom ») -> appelle `finish_draft`. Jamais avant qu'il l'ait dit après la lecture.")
             appendLine("    - Il reste un point à confirmer (`to_confirm_with_user`) -> un simple « oui » ne suffit pas pour `finish_draft` : corrige avec `propose_draft` selon sa réponse, ou demande-lui en une phrase laquelle des deux versions il veut. Il peut garder son texte tel quel s'il le dit clairement.")
             appendLine("    - Il veut réentendre le texte -> rappelle `propose_draft` avec le même texte.")
-            appendLine("12. Mise en page d'un e-mail -> salutation, ligne vide, paragraphes courts, ligne vide, formule de politesse, signature. Un SMS ou WhatsApp reste court et naturel, sans formule de lettre.")
+            appendLine("12. Mise en page d'un e-mail -> salutation, ligne vide, paragraphes courts, ligne vide, formule de politesse, signature. Un SMS ou WhatsApp reste court et naturel : jamais de « Cordialement » ni de signature, sauf s'il le demande.")
 
             appendProfileAndMemories(profile, memories)
             appendAmbientContext(context)
@@ -76,7 +77,7 @@ object PromptBuilder {
                     appendLine("Mode barre de recherche : corrige l'orthographe, les noms propres, adresses et lieux (utilise Google Search si utile), puis renvoie une requête de recherche courte, nette et naturelle (sans formule de politesse ni signature).")
                 }
                 AppContextKind.EMAIL_NEW, AppContextKind.EMAIL_REPLY -> {
-                    appendLine("Mode message/e-mail court : corrige grammaire, orthographe et ponctuation. S'il a parlé en portugais pour un destinataire francophone, traduis en français naturel et poli (ou garde le portugais si le destinataire écrit en portugais ou s'il le demande). S'il y a déjà un brouillon existant, fusionne proprement le tout. Mets en page : salutation, ligne vide, paragraphes courts, ligne vide, formule de politesse et sa signature si elle est connue.")
+                    appendLine("Mode message/e-mail court : corrige grammaire, orthographe et ponctuation. S'il a parlé en portugais pour un destinataire francophone, traduis en français naturel et poli (ou garde le portugais si le destinataire écrit en portugais ou s'il le demande). S'il y a déjà un brouillon existant, fusionne proprement le tout. E-mail : salutation, ligne vide, paragraphes courts, ligne vide, formule de politesse et sa signature si elle est connue. SMS ou WhatsApp : court et naturel, sans « Cordialement » ni signature.")
                 }
                 else -> {
                     appendLine("Mode texte rapide : transforme la dictée (français ou portugais) en un texte clair, naturel, sans faute d'orthographe ni de ponctuation. Si un brouillon existe déjà dans le champ, fusionne proprement.")
@@ -152,7 +153,7 @@ object PromptBuilder {
             appendLine("- texte : le fragment EXACT copié du message, le plus court possible.")
             appendLine("- ok : trouvé sur internet, écrit exactement ainsi. detail : ce que tu as trouvé, en 8 mots au plus.")
             appendLine("- corrige : seule l'orthographe est fausse et tu as trouvé la bonne. correction : le fragment corrigé, rien d'autre.")
-            appendLine("- doute : introuvable, plusieurs possibilités, ou différent de ce qu'il a dit. detail : une question courte à lui poser à voix haute, en le tutoyant.")
+            appendLine("- doute : introuvable, plusieurs possibilités, ou différent de ce qu'il a dit. detail : une question courte à lui poser à voix haute, en le tutoyant. Il ne sait pas écrire : jamais de question sur l'orthographe ou une lettre.")
             appendLine("- 4 faits au plus. Rien à vérifier -> {\"faits\":[]}. Ne déclare jamais « ok » sans l'avoir trouvé.")
             appendProfileAndMemories(profile, memories)
             if (spokenByUser.isNotBlank()) {

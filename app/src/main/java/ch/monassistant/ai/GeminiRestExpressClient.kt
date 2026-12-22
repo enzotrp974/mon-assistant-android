@@ -246,7 +246,8 @@ class GeminiRestExpressClient(
                         profile,
                         memories
                     )
-                )
+                ),
+                lastWords = spokenByUser.trim().substringAfterLast('\n')
             )
         }
     }

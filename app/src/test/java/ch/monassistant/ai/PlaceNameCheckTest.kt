@@ -55,6 +55,21 @@ class PlaceNameCheckTest {
     }
 
     @Test
+    fun townsThatSoundTheSameAreToldApartByWhereTheyAre() = runTest {
+        val offline = PlaceNameCheck({ throw IOException("panne") })
+        val question = offline.review(guess("Carrouge")).facts.single()
+
+        assertEquals(FactStatus.DOUBT, question.status)
+        assertEquals("c'est dans le canton de Vaud, ou dans le canton de Genève ?", question.detail)
+
+        val inGeneva = offline.review(guess("Carrouge"), lastWords = "Non, c'est à Genève")
+        assertEquals("Je suis à Carouge.", DraftProofreading.applyFacts(draft("Je suis à Carrouge."), inGeneva.facts).body)
+
+        val inVaud = offline.review(guess("Carrouge"), lastWords = "dans le canton de Vaud").facts.single()
+        assertEquals(FactStatus.OK, inVaud.status)
+    }
+
+    @Test
     fun unrelatedSuggestionIsNeverUsed() = runTest {
         val review = check("lausanne" to "Lausanne").review(guess("Villa Bellerive", "Lausanne"))
 

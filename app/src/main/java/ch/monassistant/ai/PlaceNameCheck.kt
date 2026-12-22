@@ -27,20 +27,22 @@ internal class PlaceNameCheck(
     private val placesByEar: () -> PlacesByEar = { PlacesByEar.shared }
 ) {
 
-    suspend fun review(guesses: PlaceGuesses): PlaceReview = coroutineScope {
-        val facts = guesses.places.take(MAX_PLACES).map { place -> async { check(place) } }.awaitAll()
+    /** [lastWords] : ce qu'il vient de dire. « À Genève » répond à la question posée sur un nom. */
+    suspend fun review(guesses: PlaceGuesses, lastWords: String = ""): PlaceReview = coroutineScope {
+        val facts = guesses.places.take(MAX_PLACES).map { place -> async { check(place, lastWords) } }.awaitAll()
         PlaceReview(
             facts = facts.filterNotNull(),
             hasUnknownNames = guesses.hasOtherNames || facts.any { it == null } || guesses.places.size > MAX_PLACES
         )
     }
 
-    private suspend fun check(place: PlaceGuess): ReviewedFact? = coroutineScope {
+    private suspend fun check(place: PlaceGuess, lastWords: String): ReviewedFact? = coroutineScope {
         val name = coreName(place.text)
         if (name.isBlank()) return@coroutineScope null
         when (val heard = placesByEar().find(name)) {
             is PlacesByEar.Match.Found -> return@coroutineScope proven(name, heard.name)
-            is PlacesByEar.Match.Ambiguous -> return@coroutineScope doubt(name, heard.names)
+            is PlacesByEar.Match.Ambiguous -> return@coroutineScope settledBy(lastWords, heard)?.let { proven(name, it) }
+                ?: doubt(name, heard.names, heard.regions)
             null -> Unit
         }
         lookUp(name)?.let { official -> return@coroutineScope proven(name, official) }
@@ -56,12 +58,29 @@ internal class PlaceNameCheck(
         when (found.size) {
             0 -> null
             1 -> proven(name, found.single())
-            else -> doubt(name, found)
+            else -> doubt(name, found, regions = emptyList())
         }
     }
 
-    private fun doubt(name: String, spellings: List<String>) =
-        ReviewedFact(name, FactStatus.DOUBT, detail = "« ${spellings[0]} » ou « ${spellings[1]} » ?", isProven = true)
+    private fun settledBy(lastWords: String, heard: PlacesByEar.Match.Ambiguous): String? {
+        val said = " ${DraftProofreading.normalize(lastWords)} "
+        return heard.names.zip(heard.regions).filter { (_, region) -> " ${DraftProofreading.normalize(region)} " in said }
+            .map { it.first }.singleOrNull()
+    }
+
+    /** Il entend la question, il ne la lit pas : deux noms qui se disent pareil se distinguent par l'endroit. */
+    private fun doubt(name: String, names: List<String>, regions: List<String>): ReviewedFact {
+        val soundAlike = PlacesByEar.soundOf(names[0]) == PlacesByEar.soundOf(names[1])
+        val question = when {
+            !soundAlike -> "« ${names[0]} » ou « ${names[1]} » ?"
+            regions.distinct().size == 2 -> "c'est ${canton(regions[0])}, ou ${canton(regions[1])} ?"
+            else -> "c'est dans quelle ville ?"
+        }
+        return ReviewedFact(name, FactStatus.DOUBT, detail = question, isProven = true)
+    }
+
+    private fun canton(region: String) =
+        "dans le canton ${if (region == "Valais" || region == "Jura") "du" else "de"} $region"
 
     private suspend fun lookUp(name: String): String? = try {
         directory.officialName(name)

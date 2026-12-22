@@ -505,7 +505,9 @@ class GeminiLiveSession(
                 }
                 is LiveServerEvent.WebSearchQueries -> {
                     val query = event.queries.firstOrNull().orEmpty()
-                    if (query.isNotBlank()) {
+                    // Google cite souvent sa recherche avec sa réponse : elle est alors finie, et c'est à lui de parler.
+                    val hasAlreadyAnswered = synchronized(assistantTranscriptBuffer) { assistantTranscriptBuffer.isNotEmpty() }
+                    if (query.isNotBlank() && !hasAlreadyAnswered) {
                         emitEvent(VoiceUiEvent.WebVerificationStarted(query))
                     }
                 }

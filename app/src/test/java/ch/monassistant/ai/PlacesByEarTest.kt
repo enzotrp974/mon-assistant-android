@@ -51,7 +51,7 @@ class PlacesByEarTest {
 
     @Test
     fun twoTownsThatSoundAlikeAreHisChoice() {
-        assertEquals(Match.Ambiguous(listOf("Carrouge", "Carouge")), places.find("Carrouge"))
+        assertEquals(Match.Ambiguous(listOf("Carrouge", "Carouge"), listOf("Vaud", "Genève")), places.find("Carrouge"))
     }
 
     @Test
