@@ -74,7 +74,11 @@ internal fun ReviewListeningPanel(state: MainUiState, modifier: Modifier = Modif
         ) {
             // Pendant sa question, le micro n'est coupé que le temps de parler : ce n'est pas une pause.
             VoiceOrb(
-                sessionState = if (isAsking) VoiceSessionState.SPEAKING else state.sessionState,
+                sessionState = when {
+                    isAsking -> VoiceSessionState.SPEAKING
+                    state.isProofreading -> VoiceSessionState.THINKING
+                    else -> state.sessionState
+                },
                 audioLevel = state.audioLevel,
                 coreSize = if (isCompact) 36.dp else 52.dp
             )
@@ -132,7 +136,7 @@ internal fun DraftChecksCard(checks: List<DraftCheck>, modifier: Modifier = Modi
 private fun CheckLine(check: DraftCheck) {
     val look = when (check.status) {
         DraftCheckStatus.VERIFIED ->
-            CheckLook(Icons.Rounded.CheckCircle, MonAssistantColors.SuccessGreen, "Trouvé sur internet")
+            CheckLook(Icons.Rounded.CheckCircle, MonAssistantColors.SuccessGreen, "Vérifié, c'est bien écrit")
         DraftCheckStatus.CORRECTED ->
             CheckLook(Icons.Rounded.AutoFixHigh, MonAssistantColors.SuccessGreen, "Je l'ai corrigé")
         DraftCheckStatus.TO_CONFIRM ->
@@ -142,7 +146,7 @@ private fun CheckLine(check: DraftCheck) {
                 check.detail.replaceFirstChar { it.uppercase() }.ifBlank { "À confirmer" }
             )
         DraftCheckStatus.NOT_CHECKED ->
-            CheckLook(Icons.Rounded.CloudOff, MonAssistantColors.InkMuted, "Je n'ai pas pu les vérifier sur internet")
+            CheckLook(Icons.Rounded.CloudOff, MonAssistantColors.InkMuted, "Je n'ai pas pu tous les vérifier")
     }
     Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
         Icon(imageVector = look.icon, contentDescription = null, tint = look.tint, modifier = Modifier.size(28.dp))

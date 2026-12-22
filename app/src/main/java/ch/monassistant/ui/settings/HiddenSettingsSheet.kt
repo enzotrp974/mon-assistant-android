@@ -552,6 +552,12 @@ fun HiddenSettingsSheet(
                 )
             }
 
+            Text(
+                text = "Noms de rues et de communes : © swisstopo",
+                color = MonAssistantColors.InkMuted,
+                fontSize = 13.sp
+            )
+
             Spacer(modifier = Modifier.height(12.dp))
         }
     }

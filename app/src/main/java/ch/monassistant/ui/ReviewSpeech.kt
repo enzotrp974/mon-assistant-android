@@ -34,14 +34,14 @@ internal object ReviewSpeech {
             buildList {
                 if (corrected.isNotEmpty()) add("Corrigi ${corrected.joinToString(" e ") { it.label }}.")
                 doubts.take(MAX_SPOKEN_DOUBTS).forEach { add("Tenho uma dúvida: ${spoken(it)}") }
-                if (notChecked) add("Não consegui verificar os nomes na internet.")
+                if (notChecked) add("Não consegui verificar todos os nomes.")
                 add(if (doubts.isEmpty()) "Queres mudar alguma coisa, ou está bom assim?" else "O que é que ponho?")
             }
         } else {
             buildList {
                 if (corrected.isNotEmpty()) add("J'ai corrigé ${corrected.joinToString(" et ") { it.label }}.")
                 doubts.take(MAX_SPOKEN_DOUBTS).forEach { add("J'ai un doute : ${spoken(it)}") }
-                if (notChecked) add("Je n'ai pas pu vérifier les noms sur internet.")
+                if (notChecked) add("Je n'ai pas pu vérifier tous les noms.")
                 add(
                     if (doubts.isEmpty()) {
                         "Tu veux changer quelque chose, ou c'est bon comme ça ?"

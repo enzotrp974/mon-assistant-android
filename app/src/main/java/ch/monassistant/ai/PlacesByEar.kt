@@ -5,6 +5,7 @@ import java.text.Normalizer
 /**
  * Rues, communes et localités de Suisse romande (répertoire officiel, © swisstopo), livrées avec l'app :
  * retrouver « Henri-Mussard » quand la dictée a entendu « Henri Moussart » ne dépend ni du réseau ni d'un quota.
+ * Chaque ligne donne le nom et sa sonorité déjà calculée : le téléphone charge tout en une fraction de seconde.
  */
 internal class PlacesByEar(lines: Sequence<String>) {
 
@@ -14,30 +15,36 @@ internal class PlacesByEar(lines: Sequence<String>) {
         data class Ambiguous(val names: List<String>) : Match
     }
 
-    private class Place(val name: String, val isNearby: Boolean) {
+    private class Place(val name: String, val sound: String, val isNearby: Boolean) {
         val type = streetType(name)
         val core = if (type.isEmpty()) name else name.drop(type.length).trimStart()
         val plainCore = plain(core)
-        val sound = soundOf(core)
+        val plainName = if (type.isEmpty()) plainCore else plain(name)
     }
 
     private val places: List<Place>
     private val bySoundStart: Map<Char?, List<Place>>
+
+    /** « Plainpalais » ou « Mussard » : un quartier n'existe souvent que dans le nom de ses rues. */
     private val nearbyWords: Map<String, List<String>>
 
     init {
-        var canton = ""
-        places = lines.mapNotNull { line ->
-            if (line.startsWith("#")) canton = line.drop(1)
-            line.takeIf { it.isNotBlank() && !it.startsWith("#") }?.let { Place(it, isNearby = canton == HOME_CANTON) }
-        }.toList()
+        var section = ""
+        val found = mutableListOf<Place>()
+        val words = mutableMapOf<String, MutableList<String>>()
+        for (line in lines) {
+            if (line.startsWith("#")) {
+                section = line
+                continue
+            }
+            val name = line.substringBefore('\t')
+            val sound = line.substringAfter('\t', "")
+            if (section == WORDS_SECTION) words.getOrPut(sound) { mutableListOf() } += name
+            else if (name.isNotBlank()) found += Place(name, sound, isNearby = section == HOME_SECTION)
+        }
+        places = found
+        nearbyWords = words
         bySoundStart = places.groupBy { it.sound.firstOrNull() }
-        // « Plainpalais » ou « Mussard » : un quartier n'existe souvent que dans le nom de ses rues.
-        nearbyWords = places.asSequence().filter { it.isNearby }
-            .flatMap { it.core.split(' ', '-', '\'', '’') }
-            .filter { it.length >= MIN_LONE_WORD && it.first().isUpperCase() }
-            .distinct()
-            .groupBy(::soundOf)
     }
 
     /** `null` : aucun lieu connu ne s'écrit ni ne se prononce ainsi. */
@@ -101,8 +108,9 @@ internal class PlacesByEar(lines: Sequence<String>) {
 
     /** « Plainpalais » n'est pas une commune, mais « Plaine de Plainpalais » en donne l'orthographe. */
     private fun officialPart(plainCore: String, nearbyOnly: Boolean): String? {
+        val whole = " $plainCore "
         val pattern = Regex("(?<![\\p{L}])" + plainCore.split(' ').joinToString("[ '’-]+") { Regex.escape(it) } + "(?![\\p{L}])")
-        return places.asSequence().filter { it.isNearby || !nearbyOnly }.firstNotNullOfOrNull { place ->
+        return places.asSequence().filter { (it.isNearby || !nearbyOnly) && whole in " ${it.plainName} " }.firstNotNullOfOrNull { place ->
             pattern.find(foldLetters(place.name))?.let { place.name.substring(it.range) }
         }
     }
@@ -111,7 +119,8 @@ internal class PlacesByEar(lines: Sequence<String>) {
         if (spokenType.isEmpty()) core.replace(leadingParticle, "").replace(leadingArticle, "") else "$spokenType $core"
 
     companion object {
-        private const val HOME_CANTON = "GE"
+        private const val HOME_SECTION = "#GE"
+        private const val WORDS_SECTION = "#mots"
         private const val MIN_LETTERS = 3
         private const val MIN_LONE_WORD = 6
         private const val MIN_SOUNDS = 2
@@ -145,12 +154,33 @@ internal class PlacesByEar(lines: Sequence<String>) {
         }
 
         /** Une lettre pour une lettre, sans accent ni majuscule : les positions ne bougent pas. */
-        private fun foldLetters(text: String): String = Normalizer.normalize(text, Normalizer.Form.NFC)
-            .map { Normalizer.normalize(it.toString(), Normalizer.Form.NFD).first().lowercaseChar() }
-            .joinToString("")
+        private fun foldLetters(text: String): String = buildString(text.length) {
+            for (char in text) append(foldLetter(char))
+        }
 
-        private fun plain(text: String): String =
-            foldLetters(text).split(Regex("[^a-z0-9]+")).filter { it.isNotEmpty() }.joinToString(" ")
+        private fun foldLetter(char: Char): Char =
+            if (char.code < 128) char.lowercaseChar()
+            else Normalizer.normalize(char.toString(), Normalizer.Form.NFD).first().lowercaseChar()
+
+        private fun plain(text: String): String = buildString(text.length) {
+            for (char in text) {
+                val letter = foldLetter(char)
+                if (letter in 'a'..'z' || letter in '0'..'9') append(letter) else if (isNotEmpty() && last() != ' ') append(' ')
+            }
+        }.trimEnd()
+
+        /** Ajoute au fichier brut la sonorité de chaque nom, et les mots de chez lui qui peuvent s'entendre seuls. */
+        internal fun withSounds(lines: List<String>): List<String> {
+            val names = lines.map { it.substringBefore('\t') }.filter { it.isNotBlank() }.takeWhile { it != WORDS_SECTION }
+            val nearbyWords = names.drop(1).takeWhile { !it.startsWith("#") }
+                .flatMap { coreOf(it).split(' ', '-', '\'', '’') }
+                .filter { it.length >= MIN_LONE_WORD && it.first().isUpperCase() }
+                .distinct().sorted()
+            return names.map { if (it.startsWith("#")) it else "$it\t${soundOf(coreOf(it))}" } +
+                WORDS_SECTION + nearbyWords.map { "$it\t${soundOf(it)}" }
+        }
+
+        private fun coreOf(name: String): String = name.drop(streetType(name).length).trimStart()
 
         /** Ce qu'on entend en français : lettres muettes retirées, façons d'écrire un même son réunies. */
         internal fun soundOf(text: String): String = text.lowercase()

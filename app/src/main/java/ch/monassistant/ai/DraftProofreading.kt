@@ -185,7 +185,7 @@ internal object DraftProofreading {
     val namesNotChecked = DraftCheck(
         label = "Noms et adresses",
         status = DraftCheckStatus.NOT_CHECKED,
-        detail = "pas vérifiés sur internet"
+        detail = "pas tous vérifiés"
     )
 
     /** « Val » ne doit pas toucher « Valérie ». */

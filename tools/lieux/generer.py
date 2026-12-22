@@ -2,6 +2,7 @@
 
     curl -O https://data.geo.admin.ch/ch.swisstopo.amtliches-strassenverzeichnis/amtliches-strassenverzeichnis_ch/amtliches-strassenverzeichnis_ch_2056.csv.zip
     python3 tools/lieux/generer.py amtliches-strassenverzeichnis_ch_2056.csv.zip
+    REGENERER_LIEUX=1 ./gradlew testDebugUnitTest --tests '*PlacesFileTest'   # ajoute la sonorité de chaque nom
 """
 import csv
 import io
