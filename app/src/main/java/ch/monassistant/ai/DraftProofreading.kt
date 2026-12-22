@@ -18,6 +18,25 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlin.math.abs
 
+internal enum class FactStatus { OK, CORRECTED, DOUBT }
+
+/** Un point relu dans le message ; [isProven] exige une vraie source, jamais la parole du modèle. */
+internal data class ReviewedFact(
+    val text: String,
+    val status: FactStatus,
+    val correction: String = "",
+    val detail: String = "",
+    val isProven: Boolean
+) {
+    fun overlapsAny(others: List<ReviewedFact>): Boolean {
+        val mine = DraftProofreading.normalize(text)
+        return others.any { other ->
+            val theirs = DraftProofreading.normalize(other.text)
+            mine in theirs || theirs in mine
+        }
+    }
+}
+
 /**
  * Règles locales de la seconde lecture. Il ne peut pas repérer une erreur à l'écrit : rien n'est donc
  * annoncé « vérifié » sans vraie recherche internet, et un chiffre n'est jamais changé en silence.
@@ -91,7 +110,10 @@ internal object DraftProofreading {
      * Applique la réponse du relecteur. [hasSearchEvidence] vient des métadonnées de Google, pas des
      * affirmations du modèle : sans recherche réelle, aucun fait n'est marqué vérifié ni corrigé.
      */
-    fun applyReview(draft: DraftMessage, rawReview: String, hasSearchEvidence: Boolean): DraftMessage? {
+    fun applyReview(draft: DraftMessage, rawReview: String, hasSearchEvidence: Boolean): DraftMessage? =
+        parseFacts(rawReview, hasSearchEvidence)?.let { applyFacts(draft, it) }
+
+    fun parseFacts(rawReview: String, hasSearchEvidence: Boolean): List<ReviewedFact>? {
         val cleaned = rawReview.substringAfter("```json", rawReview).substringBefore("```").trim()
         val start = cleaned.indexOf('{')
         val end = cleaned.lastIndexOf('}')
@@ -99,35 +121,50 @@ internal object DraftProofreading {
         val root = runCatching { json.parseToJsonElement(cleaned.substring(start, end + 1)).jsonObject }
             .getOrNull() ?: return null
         val facts = root["faits"] as? JsonArray ?: return null
+        return facts.mapNotNull { element ->
+            val fact = element as? JsonObject ?: return@mapNotNull null
+            val status = when (fact.string("statut").lowercase()) {
+                "ok" -> FactStatus.OK
+                "corrige", "corrigé" -> FactStatus.CORRECTED
+                "doute" -> FactStatus.DOUBT
+                else -> return@mapNotNull null
+            }
+            ReviewedFact(
+                text = fact.string("texte").take(MAX_FRAGMENT_LENGTH),
+                status = status,
+                correction = fact.string("correction"),
+                detail = fact.string("detail").take(160),
+                isProven = hasSearchEvidence
+            )
+        }
+    }
 
+    fun applyFacts(draft: DraftMessage, facts: List<ReviewedFact>): DraftMessage {
         var subject = draft.subject
         var body = draft.body
         val checks = mutableListOf<DraftCheck>()
         var hasUnprovenClaim = false
 
-        for (element in facts) {
-            val fact = element as? JsonObject ?: continue
-            val text = fact.string("texte").take(MAX_FRAGMENT_LENGTH)
+        for (fact in facts) {
+            val text = fact.text
             if (text.length < 2 || (text !in body && text !in subject.orEmpty())) continue
-            val detail = fact.string("detail").take(160)
-
-            when (fact.string("statut").lowercase()) {
-                "ok" -> if (hasSearchEvidence) {
-                    checks += DraftCheck(text, DraftCheckStatus.VERIFIED, detail)
+            when (fact.status) {
+                FactStatus.OK -> if (fact.isProven) {
+                    checks += DraftCheck(text, DraftCheckStatus.VERIFIED, fact.detail)
                 } else {
                     hasUnprovenClaim = true
                 }
 
-                "corrige", "corrigé" -> {
-                    val replacement = fact.string("correction")
+                FactStatus.CORRECTED -> {
+                    val replacement = fact.correction
                     val wholeWords = wholeWords(text)
                     when {
                         replacement.isBlank() || replacement == text -> Unit
-                        hasSearchEvidence && isSafeSpellingFix(text, replacement) &&
+                        fact.isProven && isSafeSpellingFix(text, replacement) &&
                             (wholeWords.containsMatchIn(body) || wholeWords.containsMatchIn(subject.orEmpty())) -> {
                             body = wholeWords.replace(body) { replacement }
                             subject = subject?.let { wholeWords.replace(it) { replacement } }
-                            checks += DraftCheck(replacement, DraftCheckStatus.CORRECTED, detail)
+                            checks += DraftCheck(replacement, DraftCheckStatus.CORRECTED, fact.detail)
                         }
                         else -> checks += DraftCheck(
                             label = text,
@@ -137,7 +174,7 @@ internal object DraftProofreading {
                     }
                 }
 
-                "doute" -> checks += DraftCheck(text, DraftCheckStatus.TO_CONFIRM, detail)
+                FactStatus.DOUBT -> checks += DraftCheck(text, DraftCheckStatus.TO_CONFIRM, fact.detail)
             }
         }
 
@@ -196,7 +233,7 @@ internal object DraftProofreading {
         return previous[b.length]
     }
 
-    private fun normalize(text: String): String {
+    fun normalize(text: String): String {
         return Normalizer.normalize(text.lowercase(), Normalizer.Form.NFD)
             .replace(Regex("\\p{M}+"), "")
             .replace(Regex("[^a-z0-9]+"), " ")

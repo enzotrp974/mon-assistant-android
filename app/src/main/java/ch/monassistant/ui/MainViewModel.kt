@@ -529,6 +529,7 @@ class MainViewModel(
         karaokeReader?.stop()
         resumeMicAfterFallbackTts = false
         stopActiveSessionOnly()
+        if (reviewedDraft == null) lastSpokenWords = ""
 
         val baseContext = if (currentState.isContextDismissed) {
             ScreenContextSnapshot(kind = AppContextKind.STANDALONE)
@@ -581,7 +582,9 @@ class MainViewModel(
             launch {
                 session.audioLevelFlow.collect { level ->
                     _uiState.update { it.copy(audioLevel = level.coerceIn(0f, 1f)) }
-                    if (voiceActivity.isVoice(level)) restartListeningTimer()
+                    val state = _uiState.value
+                    val isHisTurn = state.reviewPhase == ReviewPhase.LISTENING && state.sessionState == VoiceSessionState.LISTENING
+                    if (isHisTurn && voiceActivity.isVoice(level)) restartListeningTimer()
                 }
             }
             launch {
@@ -863,7 +866,7 @@ class MainViewModel(
     /** Sa langue à lui, sauf si un doute est formulé dans la langue du message. */
     private fun reviewLanguage(draft: DraftMessage): DraftLanguage {
         if (draft.checks.any { it.status == DraftCheckStatus.TO_CONFIRM }) return draft.language
-        return DraftLanguage.guess(lastSpokenWords)
+        return if (lastSpokenWords.isBlank()) draft.language else DraftLanguage.guess(lastSpokenWords)
     }
 
     /** Lecture demandée d'un geste : elle garde la conversation ouverte s'il y en a une. */
@@ -923,6 +926,7 @@ class MainViewModel(
         stopVoiceSession()
         karaokeReader?.stop()
         sessionEditHints.clear()
+        lastSpokenWords = ""
         _uiState.update {
             it.copy(
                 currentDraft = null,
@@ -1269,6 +1273,8 @@ class MainViewModel(
 
     fun openRecentDraft(draft: DraftMessage) {
         draftOriginContext = null
+        // Un ancien message ne se colle pas dans une conversation d'une autre app : il reste à copier.
+        if (draft.targetPackage != _uiState.value.pinnedTarget?.packageName) dismissContext()
         showDraftForReview(draft)
     }
 

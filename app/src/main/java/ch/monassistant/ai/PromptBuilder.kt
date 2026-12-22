@@ -167,6 +167,33 @@ object PromptBuilder {
         }.trim()
     }
 
+    fun buildPlaceSpellingsPrompt(
+        draft: DraftMessage,
+        spokenByUser: String,
+        profile: UserProfile,
+        memories: List<MemoryEntry>
+    ): String {
+        return buildString {
+            appendLine("Un homme de Suisse romande a dicté ce message ; la dictée écrit souvent mal les noms de lieux.")
+            appendLine("Repère chaque nom de rue, d'immeuble, de quartier ou de commune (4 au plus). Un immeuble porte souvent le nom d'une personne : « l'immeuble Jean Dupont » est un lieu. Ne prends pas les personnes à qui il parle.")
+            appendLine()
+            appendLine("""Réponds UNIQUEMENT par ce JSON : {"lieux":[{"texte":"...","orthographes":["...","..."]}],"autres":["..."]}""")
+            appendLine("- texte : le fragment EXACT copié du message, avec « rue », « avenue », « immeuble »…, sans numéro ni code postal.")
+            appendLine("- orthographes : 5 orthographes différentes qui se prononcent pareil, la plus probable d'abord, en pensant aux vrais lieux de Suisse.")
+            appendLine("- autres : les noms d'entreprises, de régies, d'écoles ou de lieux hors de Suisse. Aucun -> [].")
+            appendProfileAndMemories(profile, memories)
+            if (spokenByUser.isNotBlank()) {
+                appendLine()
+                appendLine("[CE QU'IL A DIT]")
+                appendLine(spokenByUser.trim().takeLast(1500))
+            }
+            appendLine()
+            appendLine("[MESSAGE]")
+            draft.subject?.takeIf { it.isNotBlank() }?.let { appendLine("Objet : $it") }
+            appendLine(draft.body)
+        }.trim()
+    }
+
     fun buildQuickRewritePrompt(
         draft: DraftMessage,
         action: QuickRewriteAction,

@@ -221,6 +221,9 @@ data class GeminiModelConfig(
         const val DEFAULT_FAST_MODEL = "gemini-3.8-flash"
         const val DEFAULT_VOICE_NAME = "Aoede"
 
+        /** Nom tenu à jour par Google : modèle léger, rarement saturé, avec son propre quota. */
+        const val BACKUP_FAST_MODEL = "gemini-flash-lite-latest"
+
         /** Modèles arrêtés ou sur le départ chez Google, encore présents dans d'anciennes installations. */
         private val RETIRED_MODEL_PREFIXES = listOf("gemini-1.5", "gemini-2.0", "gemini-2.5")
 
