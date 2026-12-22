@@ -834,6 +834,24 @@ class MainViewModelTest {
     }
 
     @Test
+    fun `pasting during the reading neither asks nor reopens the microphone`() = runTest {
+        memoryRepo.seedProfile(UserProfile(enzoSetupCompleted = true, dadOnboardingCompleted = true))
+        val vm = createViewModel()
+        runCurrent()
+        vm.startVoiceSession()
+        runCurrent()
+        liveSession.emitEvent(VoiceUiEvent.DraftProposed(simpleDraft))
+        runCurrent()
+        assertEquals(ReviewPhase.READING, vm.uiState.value.reviewPhase)
+        vm.scheduleBackgroundInsert()
+        karaokeReader.finish()
+        advanceUntilIdle()
+        assertEquals(1, karaokeReader.speakCalls.size)
+        assertEquals(ReviewPhase.OFF, vm.uiState.value.reviewPhase)
+        assertEquals(VoiceSessionState.IDLE, liveSession.stateFlow.value)
+    }
+
+    @Test
     fun `opening an old message reads it without starting a conversation`() = runTest {
         memoryRepo.seedProfile(UserProfile(enzoSetupCompleted = true, dadOnboardingCompleted = true))
         val vm = createViewModel()

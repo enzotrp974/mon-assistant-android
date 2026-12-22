@@ -485,7 +485,8 @@ class GeminiLiveSession(
                 is LiveServerEvent.InputTranscript -> {
                     val combined = appendTranscriptFragment(userTranscriptBuffer, event.text)
                     if (combined.isNotEmpty()) {
-                        hasSpokenSinceDoubt = true
+                        // Un bout de phrase arrivé en retard répète son « c'est bon » d'avant la question.
+                        if (System.nanoTime() - insistedAtNanos > MIN_NANOS_BEFORE_ACCEPT) hasSpokenSinceDoubt = true
                         emitEvent(VoiceUiEvent.TranscriptUser(combined))
                     }
                 }
@@ -750,11 +751,7 @@ class GeminiLiveSession(
     }
 
     /** Rappeler l'outil dans la foulée n'est pas une réponse : il faut que lui ait reparlé. */
-    private fun hasAnsweredDoubt(): Boolean {
-        if (!hasInsistedOnDoubt) return false
-        val sinceQuestion = System.nanoTime() - insistedAtNanos
-        return sinceQuestion > NANOS_TO_ANSWER_DOUBT || (hasSpokenSinceDoubt && sinceQuestion > MIN_NANOS_BEFORE_ACCEPT)
-    }
+    private fun hasAnsweredDoubt(): Boolean = hasInsistedOnDoubt && hasSpokenSinceDoubt
 
     /** Après un brouillon ou une validation, le téléphone prend le relais ; un doute, lui, demande une question. */
     private fun needsSpokenReply(response: LiveFunctionResponsePayload): Boolean =
@@ -1233,7 +1230,6 @@ class GeminiLiveSession(
     companion object {
         private const val MAX_RESUME_ATTEMPTS = 5
         private const val MIN_NANOS_BEFORE_ACCEPT = 1_500_000_000L
-        private const val NANOS_TO_ANSWER_DOUBT = 6_000_000_000L
         private const val BACKUP_AFTER_MS = 6_000L
         private const val STATUS_DOUBT_PENDING = "doubt_pending"
         private const val KEY_REFUSED_MESSAGE =

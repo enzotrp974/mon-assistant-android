@@ -28,12 +28,10 @@ internal data class ReviewedFact(
     val detail: String = "",
     val isProven: Boolean
 ) {
-    fun overlapsAny(others: List<ReviewedFact>): Boolean {
-        val mine = DraftProofreading.normalize(text)
-        return others.any { other ->
-            val theirs = DraftProofreading.normalize(other.text)
-            mine in theirs || theirs in mine
-        }
+    /** Même lieu, ou un morceau de ce lieu. « Régie de Carouge » n'est pas couverte par « Carouge ». */
+    fun isCoveredBy(others: List<ReviewedFact>): Boolean {
+        val mine = DraftProofreading.normalize(PlaceNameCheck.coreName(text))
+        return others.any { other -> " $mine " in " ${DraftProofreading.normalize(PlaceNameCheck.coreName(other.text))} " }
     }
 }
 
@@ -46,6 +44,7 @@ internal object DraftProofreading {
     const val MAX_CHECKS = 4
     private const val MAX_FRAGMENT_LENGTH = 90
     private const val MAX_EDIT_RATIO = 0.25
+    private const val MIN_SOUNDS = 2
 
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
 
@@ -160,7 +159,7 @@ internal object DraftProofreading {
                     val wholeWords = wholeWords(text)
                     when {
                         replacement.isBlank() || replacement == text -> Unit
-                        fact.isProven && isSafeSpellingFix(text, replacement) &&
+                        fact.isProven && (isSafeSpellingFix(text, replacement) || soundsTheSame(text, replacement)) &&
                             (wholeWords.containsMatchIn(body) || wholeWords.containsMatchIn(subject.orEmpty())) -> {
                             body = wholeWords.replace(body) { replacement }
                             subject = subject?.let { wholeWords.replace(it) { replacement } }
@@ -169,7 +168,7 @@ internal object DraftProofreading {
                         else -> checks += DraftCheck(
                             label = text,
                             status = DraftCheckStatus.TO_CONFIRM,
-                            detail = "j'ai trouvé « ${replacement.take(MAX_FRAGMENT_LENGTH)} »"
+                            detail = PlaceQuestions.found(replacement.take(MAX_FRAGMENT_LENGTH), draft.language)
                         )
                     }
                 }
@@ -218,6 +217,11 @@ internal object DraftProofreading {
         if (a.firstOrNull() != b.firstOrNull()) return false
         return levenshtein(a, b) <= maxOf(a.length, b.length) * MAX_EDIT_RATIO
     }
+
+    /** « Mairin » et « Meyrin » se disent pareil : lui demander lequel choisir n'aurait aucun sens. */
+    private fun soundsTheSame(from: String, to: String): Boolean =
+        to.length <= MAX_FRAGMENT_LENGTH && '\n' !in to && from.filter(Char::isDigit) == to.filter(Char::isDigit) &&
+            PlacesByEar.soundOf(from).let { it.length >= MIN_SOUNDS && it == PlacesByEar.soundOf(to) }
 
     private fun levenshtein(a: String, b: String): Int {
         var previous = IntArray(b.length + 1) { it }

@@ -1,6 +1,7 @@
 package ch.monassistant.ai
 
 import ch.monassistant.core.model.DraftCheckStatus
+import ch.monassistant.core.model.DraftLanguage
 import ch.monassistant.core.model.DraftMessage
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -67,6 +68,42 @@ class PlaceNameCheckTest {
 
         val inVaud = offline.review(guess("Carrouge"), lastWords = "dans le canton de Vaud").facts.single()
         assertEquals(FactStatus.OK, inVaud.status)
+    }
+
+    @Test
+    fun aNameThatSoundsRightIsFixedInsteadOfAskedAbout() = runTest {
+        val offline = PlaceNameCheck({ throw IOException("panne") })
+        mapOf("Mairin" to "Meyrin", "Vérié" to "Veyrier", "Onay" to "Onex").forEach { (heard, official) ->
+            val fixed = DraftProofreading.applyFacts(draft("Je passe à $heard."), offline.review(guess(heard)).facts)
+            assertEquals("Je passe à $official.", fixed.body)
+            assertEquals(DraftCheckStatus.CORRECTED, fixed.checks.single().status)
+        }
+    }
+
+    @Test
+    fun theSameStreetNameInAnotherCantonIsNotProof() = runTest {
+        val offline = PlaceNameCheck({ throw IOException("panne") })
+        val fact = offline.review(guess("chemin de Muraz")).facts.single()
+        assertEquals(FactStatus.DOUBT, fact.status)
+        assertTrue(fact.detail, "Genève" in fact.detail && "Vaud" in fact.detail)
+    }
+
+    @Test
+    fun aPortugueseMessageIsAskedAboutInPortuguese() = runTest {
+        val offline = PlaceNameCheck({ throw IOException("panne") })
+        val fact = offline.review(guess("Carrouge"), language = DraftLanguage.PORTUGUESE).facts.single()
+        assertEquals("fica no cantão de Vaud, ou no cantão de Genebra?", fact.detail)
+
+        val answered = offline.review(guess("Carrouge"), "é em Genebra", DraftLanguage.PORTUGUESE).facts.single()
+        assertEquals("Carouge", answered.correction)
+    }
+
+    @Test
+    fun aProvenTownDoesNotHideADoubtAboutACompany() {
+        val town = ReviewedFact("Carouge", FactStatus.OK, isProven = true)
+        val building = ReviewedFact("Henri-Mussard", FactStatus.OK, isProven = true)
+        assertFalse(ReviewedFact("Régie de Carouge", FactStatus.DOUBT, isProven = true).isCoveredBy(listOf(town)))
+        assertTrue(ReviewedFact("immeuble Henri-Mussard 12", FactStatus.DOUBT, isProven = true).isCoveredBy(listOf(building)))
     }
 
     @Test

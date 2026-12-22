@@ -29,7 +29,7 @@ with zipfile.ZipFile(sys.argv[1]) as archive:
         if ligne["COM_CANTON"] not in noms:
             continue
         rue, commune = ligne["STN_LABEL"], re.sub(r" \(\w\w\)$", "", ligne["COM_NAME"])
-        localites = [re.sub(r"^\d+ ", "", x).strip() for x in ligne["ZIP_LABEL"].split(",")]
+        localites = [re.sub(r"^\d+\s+", "", x.strip()) for x in ligne["ZIP_LABEL"].split(",")]
         if len(rue) > 3 and not rue.startswith("A dénommer") and not re.match(r"^[A-Z]?\d", rue):
             noms[ligne["COM_CANTON"]].add(lisible(rue))
         noms[ligne["COM_CANTON"]].update(re.sub(r" (\d+|[A-Z]{2})$", "", x) for x in [commune, *localites] if len(x) > 2)

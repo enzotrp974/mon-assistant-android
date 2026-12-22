@@ -210,7 +210,7 @@ class MainActivity : ComponentActivity() {
         val draft = viewModel.uiState.value.currentDraft ?: return
         if (!MonAssistantRuntime.isAccessibilityConnected()) {
             copyDraft(draft)
-            viewModel.stopVoiceSession()
+            viewModel.closeConversationBeforePasting()
             viewModel.showInsertionFeedback(
                 "Je n'ai pas pu le coller tout seul. Il est copié : reste appuyé dans ton message, puis « Coller ».",
                 isWarning = true

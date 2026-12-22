@@ -1176,10 +1176,16 @@ class MainViewModel(
         }
     }
 
+    /** Dans cet ordre : arrêter la lecture pendant la conversation poserait la question ou rouvrirait le micro. */
+    fun closeConversationBeforePasting() {
+        stopVoiceSession()
+        karaokeReader?.stop()
+    }
+
     fun scheduleBackgroundInsert() {
         val draft = _uiState.value.currentDraft ?: return
         val pinned = _uiState.value.pinnedTarget
-        karaokeReader?.stop()
+        closeConversationBeforePasting()
         screenProviderResolver().scheduleInsertAfterBackground(
             subject = draft.subject,
             body = draft.body,
@@ -1219,7 +1225,7 @@ class MainViewModel(
     fun insertCurrentDraft() {
         val draft = _uiState.value.currentDraft ?: return
         val pinned = _uiState.value.pinnedTarget
-        karaokeReader?.stop()
+        closeConversationBeforePasting()
         viewModelScope.launch {
             val result = runCatching {
                 screenProviderResolver().requestInsertText(draft.subject, draft.body, pinnedTarget = pinned)
@@ -1273,8 +1279,8 @@ class MainViewModel(
 
     fun openRecentDraft(draft: DraftMessage) {
         draftOriginContext = null
-        // Un ancien message ne se colle pas dans une conversation d'une autre app : il reste à copier.
-        if (draft.targetPackage != _uiState.value.pinnedTarget?.packageName) dismissContext()
+        // Un ancien message n'était pas forcément pour cette personne : il se copie, il ne se colle pas tout seul.
+        dismissContext()
         showDraftForReview(draft)
     }
 

@@ -1,5 +1,6 @@
 package ch.monassistant.ai
 
+import ch.monassistant.core.model.DraftLanguage
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -28,21 +29,25 @@ internal class PlaceNameCheck(
 ) {
 
     /** [lastWords] : ce qu'il vient de dire. « À Genève » répond à la question posée sur un nom. */
-    suspend fun review(guesses: PlaceGuesses, lastWords: String = ""): PlaceReview = coroutineScope {
-        val facts = guesses.places.take(MAX_PLACES).map { place -> async { check(place, lastWords) } }.awaitAll()
+    suspend fun review(
+        guesses: PlaceGuesses,
+        lastWords: String = "",
+        language: DraftLanguage = DraftLanguage.FRENCH
+    ): PlaceReview = coroutineScope {
+        val facts = guesses.places.take(MAX_PLACES).map { place -> async { check(place, lastWords, language) } }.awaitAll()
         PlaceReview(
             facts = facts.filterNotNull(),
             hasUnknownNames = guesses.hasOtherNames || facts.any { it == null } || guesses.places.size > MAX_PLACES
         )
     }
 
-    private suspend fun check(place: PlaceGuess, lastWords: String): ReviewedFact? = coroutineScope {
+    private suspend fun check(place: PlaceGuess, lastWords: String, language: DraftLanguage): ReviewedFact? = coroutineScope {
         val name = coreName(place.text)
         if (name.isBlank()) return@coroutineScope null
         when (val heard = placesByEar().find(name)) {
             is PlacesByEar.Match.Found -> return@coroutineScope proven(name, heard.name)
             is PlacesByEar.Match.Ambiguous -> return@coroutineScope settledBy(lastWords, heard)?.let { proven(name, it) }
-                ?: doubt(name, heard.names, heard.regions)
+                ?: doubt(name, PlaceQuestions.which(heard.names, heard.regions, language))
             null -> Unit
         }
         lookUp(name)?.let { official -> return@coroutineScope proven(name, official) }
@@ -58,29 +63,20 @@ internal class PlaceNameCheck(
         when (found.size) {
             0 -> null
             1 -> proven(name, found.single())
-            else -> doubt(name, found, regions = emptyList())
+            else -> doubt(name, PlaceQuestions.which(found, emptyList(), language))
         }
     }
 
     private fun settledBy(lastWords: String, heard: PlacesByEar.Match.Ambiguous): String? {
         val said = " ${DraftProofreading.normalize(lastWords)} "
-        return heard.names.zip(heard.regions).filter { (_, region) -> " ${DraftProofreading.normalize(region)} " in said }
+        return heard.names.zip(heard.regions).filter { (_, region) ->
+            listOf(region, PlaceQuestions.inPortuguese(region)).any { " ${DraftProofreading.normalize(it)} " in said }
+        }
             .map { it.first }.singleOrNull()
     }
 
-    /** Il entend la question, il ne la lit pas : deux noms qui se disent pareil se distinguent par l'endroit. */
-    private fun doubt(name: String, names: List<String>, regions: List<String>): ReviewedFact {
-        val soundAlike = PlacesByEar.soundOf(names[0]) == PlacesByEar.soundOf(names[1])
-        val question = when {
-            !soundAlike -> "« ${names[0]} » ou « ${names[1]} » ?"
-            regions.distinct().size == 2 -> "c'est ${canton(regions[0])}, ou ${canton(regions[1])} ?"
-            else -> "c'est dans quelle ville ?"
-        }
-        return ReviewedFact(name, FactStatus.DOUBT, detail = question, isProven = true)
-    }
-
-    private fun canton(region: String) =
-        "dans le canton ${if (region == "Valais" || region == "Jura") "du" else "de"} $region"
+    private fun doubt(name: String, question: String) =
+        ReviewedFact(name, FactStatus.DOUBT, detail = question, isProven = true)
 
     private suspend fun lookUp(name: String): String? = try {
         directory.officialName(name)
@@ -144,4 +140,31 @@ internal class PlaceNameCheck(
             )
         }
     }
+}
+
+/** Il entend ces questions, il ne les lit pas : deux noms qui se disent pareil se distinguent par l'endroit. */
+internal object PlaceQuestions {
+
+    fun which(names: List<String>, regions: List<String>, language: DraftLanguage): String {
+        val isPortuguese = language == DraftLanguage.PORTUGUESE
+        val soundAlike = PlacesByEar.soundOf(names[0]) == PlacesByEar.soundOf(names[1])
+        return when {
+            !soundAlike && isPortuguese -> "« ${names[0]} » ou « ${names[1]} »?"
+            !soundAlike -> "« ${names[0]} » ou « ${names[1]} » ?"
+            regions.distinct().size < 2 -> if (isPortuguese) "em que cidade fica?" else "c'est dans quelle ville ?"
+            isPortuguese -> "fica no cantão de ${inPortuguese(regions[0])}, ou no cantão de ${inPortuguese(regions[1])}?"
+            else -> "c'est dans le canton ${ofRegion(regions[0])}, ou dans le canton ${ofRegion(regions[1])} ?"
+        }
+    }
+
+    fun found(name: String, language: DraftLanguage): String =
+        if (language == DraftLanguage.PORTUGUESE) "encontrei « $name »" else "j'ai trouvé « $name »"
+
+    fun inPortuguese(region: String): String = when (region) {
+        "Genève" -> "Genebra"
+        "Fribourg" -> "Friburgo"
+        else -> region
+    }
+
+    private fun ofRegion(region: String) = if (region == "Valais" || region == "Jura") "du $region" else "de $region"
 }

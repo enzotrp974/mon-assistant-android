@@ -22,6 +22,7 @@ internal class PlacesByEar(lines: Sequence<String>) {
         val type = streetType(name)
         val core = if (type.isEmpty()) name else name.drop(type.length).trimStart()
         val plainCore = plain(core)
+        val letters = plainCore.replace(" ", "")
         val plainName = if (type.isEmpty()) plainCore else plain(name)
     }
 
@@ -70,9 +71,11 @@ internal class PlacesByEar(lines: Sequence<String>) {
 
         val sound = soundOf(core)
         // « Carrouge » existe dans le canton de Vaud, mais se dit comme Carouge : là, c'est à lui de choisir.
-        val hasNearbyTwin = type.isEmpty() && bySoundStart[sound.firstOrNull()].orEmpty()
-            .any { it.isNearby && it.sound == sound }
-        places.filter { it.plainCore == plainCore && it.hasSameType() && (it.isNearby || !hasNearbyTwin) }
+        val hasNearbyTwin = bySoundStart[sound.firstOrNull()].orEmpty()
+            .any { it.isNearby && it.sound == sound && it.hasSameType() && (type.isEmpty() || particleOf(it.plainCore) == particleOf(plainCore)) }
+        // « Beau-Soleil » ou « Beausoleil » : la même rue, l'écriture d'ici l'emporte.
+        val letters = plainCore.replace(" ", "")
+        places.filter { it.letters == letters && it.hasSameType() && (it.isNearby || !hasNearbyTwin) }
             .minWithOrNull(compareBy({ !it.isNearby }, { it.type.isNotEmpty() }))
             ?.let { return Match.Found(it.written(type)) }
         if (type.isEmpty()) officialPart(plainCore, nearbyOnly = hasNearbyTwin)?.let { return Match.Found(it) }
@@ -140,6 +143,11 @@ internal class PlacesByEar(lines: Sequence<String>) {
         private const val MAX_SCORE_RATIO = 0.5
         private val leadingParticle = Regex("^(?:de la |de l['’]|des |du |de |d['’])", RegexOption.IGNORE_CASE)
         private val leadingArticle = Regex("^(?:la |le |les |l['’])", RegexOption.IGNORE_CASE)
+        private val plainParticle = Regex("^(?:de la|de l|des|du|de|d|la|les|le|l) ")
+
+        /** « rue de la Gare » et « rue des Gares » ne se confondent pas à l'oreille. */
+        private fun particleOf(plainCore: String) = plainParticle.find(plainCore)?.value.orEmpty()
+
         private val particles = setOf("de", "du", "des", "d", "la", "le", "les", "l", "a", "au", "aux", "en", "et")
         private val typeWords = listOf(
             "rue", "avenue", "chemin", "route", "boulevard", "place", "quai", "sentier", "impasse", "allée", "passage",

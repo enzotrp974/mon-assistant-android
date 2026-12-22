@@ -206,7 +206,7 @@ class GeminiRestExpressClient(
             placesJob.await() to searchJob.await()
         }
         // L'annuaire officiel passe avant la recherche : elle ne complète que ce qu'il ne connaît pas.
-        val facts = places?.facts.orEmpty().let { proven -> proven + search.orEmpty().filterNot { it.overlapsAny(proven) } }
+        val facts = places?.facts.orEmpty().let { proven -> proven + search.orEmpty().filterNot { it.isCoveredBy(proven) } }
         val reviewed = DraftProofreading.applyFacts(draft, facts)
         val isIncomplete = search == null && (places == null || places.hasUnknownNames || places.facts.isEmpty())
         val result = if (isIncomplete) {
@@ -247,7 +247,8 @@ class GeminiRestExpressClient(
                         memories
                     )
                 ),
-                lastWords = spokenByUser.trim().substringAfterLast('\n')
+                lastWords = spokenByUser.trim().substringAfterLast('\n'),
+                language = draft.language
             )
         }
     }

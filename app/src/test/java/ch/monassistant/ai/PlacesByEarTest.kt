@@ -16,6 +16,7 @@ class PlacesByEarTest {
             "Henri Moussart" to "Henri-Mussard",
             "rue de Carrouge" to "rue de Carouge",
             "avenue Vendt" to "avenue Wendt",
+            "chemin de Beausoleil" to "chemin de Beau-Soleil",
             "chemin des Palète" to "chemin des Palettes",
             "route de Shaine" to "route de Chêne",
             "rue Prevaut Martin" to "rue Prévost-Martin",
