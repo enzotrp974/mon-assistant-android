@@ -1,0 +1,249 @@
+package ch.monassistant.ai
+
+import ch.monassistant.core.model.DraftCheck
+import ch.monassistant.core.model.DraftCheckStatus
+import ch.monassistant.core.model.DraftMessage
+import ch.monassistant.core.model.MemoryEntry
+import ch.monassistant.core.model.UserProfile
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
+import java.text.Normalizer
+import java.time.DateTimeException
+import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.format.DateTimeFormatter
+import java.util.Locale
+import kotlin.math.abs
+
+/**
+ * Règles locales de la seconde lecture. Il ne peut pas repérer une erreur à l'écrit : rien n'est donc
+ * annoncé « vérifié » sans vraie recherche internet, et un chiffre n'est jamais changé en silence.
+ */
+internal object DraftProofreading {
+
+    const val MAX_CHECKS = 4
+    private const val MAX_FRAGMENT_LENGTH = 90
+    private const val MAX_EDIT_RATIO = 0.5
+
+    private val json = Json { ignoreUnknownKeys = true; isLenient = true }
+
+    private val placeCues = Regex(
+        "(?iu)\\b(rue|avenue|av\\.|chemin|ch\\.|route|rte|place|quai|boulevard|bd|impasse|allée|immeuble|" +
+            "résidence|régie|entreprise|société|sàrl|gmbh|hôpital|clinique|école|restaurant|hôtel|rua|avenida|prédio)(?=\\s|$)"
+    )
+    private val properNoun = Regex("\\p{Lu}[\\p{L}]+(?:[-'’]\\p{L}+)*")
+    private val greetings = setOf(
+        "bonjour", "bonsoir", "salut", "coucou", "cher", "chere", "chers", "cheres", "hello", "merci",
+        "ola", "bom", "boa", "caro", "cara", "obrigado", "monsieur", "madame", "mme", "m", "mr", "senhor", "senhora"
+    )
+    private val commonCapitalized = greetings + setOf(
+        "whatsapp", "gmail", "sms", "internet", "google", "noel", "paques", "suisse", "portugal", "france",
+        "objet", "je", "vous", "tu", "nous"
+    )
+
+    /** Un message sans lieu ni nom nouveau part directement : inutile de le faire attendre. */
+    fun needsWebCheck(draft: DraftMessage, profile: UserProfile, memories: List<MemoryEntry>): Boolean {
+        val text = listOfNotNull(draft.subject, draft.body).joinToString("\n")
+        val known = normalize(
+            buildString {
+                append(profile.firstName).append(' ').append(profile.fullName).append(' ')
+                append(profile.signature).append(' ').append(profile.address).append(' ')
+                memories.forEach { append(it.label).append(' ').append(it.value).append(' ') }
+            }
+        ).split(' ').toSet()
+
+        val unknownNames = unknownProperNouns(text, known)
+        if (unknownNames.isEmpty()) return false
+        // Un simple prénom d'interlocuteur (« Dis à Paulo… ») ne se vérifie pas sur internet.
+        return placeCues.containsMatchIn(text) || unknownNames.any { '-' in it } ||
+            unknownNames.zipWithNext().any { (first, second) -> "$first $second" in text }
+    }
+
+    private fun unknownProperNouns(text: String, known: Set<String>): List<String> {
+        val result = mutableListOf<String>()
+        text.lines().forEach { line ->
+            properNoun.findAll(line).forEach { match ->
+                val before = line.substring(0, match.range.first).trimEnd()
+                val startsSentence = before.isEmpty() || before.last() in ".!?:«\""
+                val words = normalize(match.value).split(' ').filter { it.isNotBlank() }
+                val previousWord = normalize(before.substringAfterLast(' '))
+                when {
+                    startsSentence -> Unit
+                    previousWord in greetings -> Unit
+                    words.all { it in known || it in commonCapitalized } -> Unit
+                    else -> result += match.value
+                }
+            }
+        }
+        return result.distinct()
+    }
+
+    /**
+     * Applique la réponse du relecteur. [hasSearchEvidence] vient des métadonnées de Google, pas des
+     * affirmations du modèle : sans recherche réelle, aucun fait n'est marqué vérifié ni corrigé.
+     */
+    fun applyReview(draft: DraftMessage, rawReview: String, hasSearchEvidence: Boolean): DraftMessage? {
+        val cleaned = rawReview.substringAfter("```json", rawReview).substringBefore("```").trim()
+        val start = cleaned.indexOf('{')
+        val end = cleaned.lastIndexOf('}')
+        if (start < 0 || end <= start) return null
+        val root = runCatching { json.parseToJsonElement(cleaned.substring(start, end + 1)).jsonObject }
+            .getOrNull() ?: return null
+        val facts = root["faits"] as? JsonArray ?: return null
+
+        var subject = draft.subject
+        var body = draft.body
+        val checks = mutableListOf<DraftCheck>()
+
+        for (element in facts) {
+            val fact = element as? JsonObject ?: continue
+            val text = fact.string("texte").take(MAX_FRAGMENT_LENGTH)
+            if (text.length < 2 || (text !in body && text !in subject.orEmpty())) continue
+            val detail = fact.string("detail").take(160)
+
+            when (fact.string("statut").lowercase()) {
+                "ok" -> if (hasSearchEvidence) {
+                    checks += DraftCheck(text, DraftCheckStatus.VERIFIED, detail)
+                }
+
+                "corrige", "corrigé" -> {
+                    val replacement = fact.string("correction")
+                    when {
+                        replacement.isBlank() || replacement == text -> Unit
+                        hasSearchEvidence && isSafeSpellingFix(text, replacement) -> {
+                            body = body.replace(text, replacement)
+                            subject = subject?.replace(text, replacement)
+                            checks += DraftCheck(replacement, DraftCheckStatus.CORRECTED, detail)
+                        }
+                        else -> checks += DraftCheck(
+                            label = text,
+                            status = DraftCheckStatus.TO_CONFIRM,
+                            detail = "j'ai trouvé « ${replacement.take(MAX_FRAGMENT_LENGTH)} »"
+                        )
+                    }
+                }
+
+                "doute" -> checks += DraftCheck(text, DraftCheckStatus.TO_CONFIRM, detail)
+            }
+        }
+
+        return draft.copy(subject = subject, body = body, checks = mergeChecks(checks, draft.checks))
+    }
+
+    /** Les doutes d'abord, puis les corrections : c'est ce qu'il doit entendre. */
+    fun mergeChecks(vararg groups: List<DraftCheck>): List<DraftCheck> {
+        val order = listOf(
+            DraftCheckStatus.TO_CONFIRM,
+            DraftCheckStatus.CORRECTED,
+            DraftCheckStatus.NOT_CHECKED,
+            DraftCheckStatus.VERIFIED
+        )
+        return groups.flatMap { it }
+            .sortedBy { order.indexOf(it.status) }
+            .distinctBy { normalize(it.label) }
+            .take(MAX_CHECKS)
+    }
+
+    /** Une correction automatique reste une retouche d'orthographe : mêmes chiffres, texte proche. */
+    fun isSafeSpellingFix(from: String, to: String): Boolean {
+        if (from.length < 3 || to.length > MAX_FRAGMENT_LENGTH || '\n' in to) return false
+        if (from.filter(Char::isDigit) != to.filter(Char::isDigit)) return false
+        val a = normalize(from)
+        val b = normalize(to)
+        return levenshtein(a, b) <= maxOf(a.length, b.length) * MAX_EDIT_RATIO
+    }
+
+    private fun levenshtein(a: String, b: String): Int {
+        var previous = IntArray(b.length + 1) { it }
+        for (i in 1..a.length) {
+            val current = IntArray(b.length + 1)
+            current[0] = i
+            for (j in 1..b.length) {
+                val cost = if (a[i - 1] == b[j - 1]) 0 else 1
+                current[j] = minOf(current[j - 1] + 1, previous[j] + 1, previous[j - 1] + cost)
+            }
+            previous = current
+        }
+        return previous[b.length]
+    }
+
+    private fun normalize(text: String): String {
+        return Normalizer.normalize(text.lowercase(), Normalizer.Form.NFD)
+            .replace(Regex("\\p{M}+"), "")
+            .replace(Regex("[^a-z0-9]+"), " ")
+            .trim()
+    }
+
+    private fun JsonObject.string(key: String): String =
+        (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim().orEmpty()
+}
+
+/** Dates du message : « mardi 14 janvier » alors que le 14 est un jeudi se voit sans internet. */
+internal object DateCoherence {
+
+    private val frenchDays = listOf("lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche")
+    private val portugueseDays = listOf(
+        "segunda-feira", "terça-feira", "quarta-feira", "quinta-feira", "sexta-feira", "sábado", "domingo"
+    )
+    private val frenchMonths = listOf(
+        "janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre",
+        "novembre", "décembre"
+    )
+    private val portugueseMonths = listOf(
+        "janeiro", "fevereiro", "março", "abril", "maio", "junho", "julho", "agosto", "setembro", "outubro",
+        "novembro", "dezembro"
+    )
+
+    private val datePattern = Regex(
+        "(?iu)(${(frenchDays + portugueseDays).joinToString("|")}),?\\s+(?:le\\s+|dia\\s+)?(\\d{1,2})(?:er)?\\s+(?:de\\s+)?" +
+            "(${(frenchMonths + portugueseMonths).joinToString("|")})(?:\\s+(?:de\\s+)?(\\d{4}))?"
+    )
+
+    fun check(text: String, today: LocalDate = LocalDate.now()): List<DraftCheck> {
+        return datePattern.findAll(text).mapNotNull { match ->
+            val (dayName, dayNumber, monthName, year) = match.destructured
+            val isPortuguese = portugueseDays.any { it.equals(dayName, ignoreCase = true) }
+            val month = indexIn(frenchMonths, portugueseMonths, monthName) + 1
+            val date = resolveDate(dayNumber.toInt(), month, year.toIntOrNull(), today)
+                ?: return@mapNotNull DraftCheck(
+                    match.value,
+                    DraftCheckStatus.TO_CONFIRM,
+                    if (isPortuguese) "esta data não existe" else "cette date n'existe pas"
+                )
+            val written = indexIn(frenchDays, portugueseDays, dayName)
+            val real = date.dayOfWeek.value - 1
+            if (written == real) return@mapNotNull null
+            val detail = if (isPortuguese) {
+                "o dia $dayNumber de $monthName é ${portugueseDays[real]}"
+            } else {
+                "le $dayNumber $monthName est un ${frenchDays[real]}"
+            }
+            DraftCheck(match.value, DraftCheckStatus.TO_CONFIRM, detail)
+        }.toList()
+    }
+
+    /** Sans année écrite, on prend l'occurrence la plus proche d'aujourd'hui. */
+    private fun resolveDate(day: Int, month: Int, year: Int?, today: LocalDate): LocalDate? {
+        val years = if (year != null) listOf(year) else listOf(today.year, today.year + 1, today.year - 1)
+        return years.mapNotNull {
+            try {
+                LocalDate.of(it, month, day)
+            } catch (_: DateTimeException) {
+                null
+            }
+        }.minByOrNull { abs(it.toEpochDay() - today.toEpochDay()) }
+    }
+
+    private fun indexIn(french: List<String>, portuguese: List<String>, value: String): Int {
+        val index = french.indexOfFirst { it.equals(value, ignoreCase = true) }
+        return if (index >= 0) index else portuguese.indexOfFirst { it.equals(value, ignoreCase = true) }
+    }
+
+    private val nowFormatter = DateTimeFormatter.ofPattern("EEEE d MMMM yyyy, HH:mm", Locale.FRENCH)
+
+    /** « mardi 22 décembre 2026, 14:05 » : sans cette ligne, « demain » ne veut rien dire pour Gemini. */
+    fun describeNow(now: LocalDateTime = LocalDateTime.now()): String = nowFormatter.format(now)
+}

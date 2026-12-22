@@ -5,6 +5,10 @@ plugins {
     id("org.jetbrains.kotlin.plugin.serialization")
 }
 
+// Tests de bout en bout sans clé : -PgeminiBase=http://10.0.2.2:8787 vise le faux serveur local.
+// Un APK compilé ainsi ne doit jamais être distribué.
+val geminiBaseOverride = providers.gradleProperty("geminiBase").orNull
+
 android {
     namespace = "ch.monassistant"
     compileSdk = 36
@@ -15,6 +19,13 @@ android {
         targetSdk = 36
         versionCode = 3
         versionName = "2.1.0"
+
+        buildConfigField(
+            "String",
+            "GEMINI_BASE",
+            "\"${geminiBaseOverride ?: "https://generativelanguage.googleapis.com"}\""
+        )
+        manifestPlaceholders["cleartext"] = (geminiBaseOverride?.startsWith("http://") == true).toString()
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

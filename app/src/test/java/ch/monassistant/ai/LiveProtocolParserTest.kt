@@ -6,6 +6,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.Base64
@@ -45,7 +46,7 @@ class LiveProtocolParserTest {
             .jsonObject["functionDeclarations"]!!.jsonArray
             .map { it.jsonObject["name"]!!.jsonPrimitive.content }
         assertEquals(
-            listOf("propose_draft", "search_contacts", "save_memory"),
+            listOf("propose_draft", "finish_draft", "save_profile", "search_contacts", "save_memory"),
             declarations
         )
     }
@@ -158,5 +159,19 @@ class LiveProtocolParserTest {
     @Test
     fun `parseServerMessage handles malformed JSON gracefully`() {
         assertTrue(LiveProtocolParser.parseServerMessage("not-json").isEmpty())
+    }
+
+    @Test
+    fun `patient setup can fall back to the minimal one and resume`() {
+        val tuned = LiveProtocolParser.buildSetupMessage("gemini-live-1", "Kore", "x", resumptionHandle = "h1")
+        assertTrue(tuned.contains("END_SENSITIVITY_LOW"))
+        assertTrue(tuned.contains("\"handle\":\"h1\""))
+        val minimal = LiveProtocolParser.buildSetupMessage("gemini-live-1", "Kore", "x", withConversationTuning = false)
+        assertFalse(minimal.contains("realtimeInputConfig"))
+        assertFalse(minimal.contains("sessionResumption"))
+        val events = LiveProtocolParser.parseServerMessage(
+            """{"sessionResumptionUpdate":{"newHandle":"h2","resumable":true}}"""
+        )
+        assertEquals(listOf(LiveServerEvent.SessionResumption("h2")), events)
     }
 }

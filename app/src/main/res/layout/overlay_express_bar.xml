@@ -118,29 +118,62 @@
         </LinearLayout>
     </LinearLayout>
 
+    <!-- Après un collage : il lit mal, donc l'écoute passe avant l'annulation. -->
     <LinearLayout
         android:id="@+id/express_undo_container"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_gravity="center_horizontal"
-        android:background="@drawable/overlay_undo_bg"
-        android:clickable="true"
-        android:contentDescription="Annuler le dernier collage"
+        android:background="@drawable/overlay_bar_bg"
         android:elevation="8dp"
-        android:focusable="false"
         android:gravity="center"
-        android:minHeight="56dp"
+        android:minHeight="64dp"
         android:orientation="horizontal"
-        android:paddingHorizontal="20dp"
+        android:paddingHorizontal="8dp"
         android:paddingVertical="8dp"
         android:visibility="gone">
+
+        <LinearLayout
+            android:id="@+id/express_btn_listen"
+            android:layout_width="wrap_content"
+            android:layout_height="52dp"
+            android:background="@drawable/overlay_btn_primary_bg"
+            android:clickable="true"
+            android:contentDescription="Écouter le texte collé"
+            android:focusable="false"
+            android:gravity="center"
+            android:orientation="horizontal"
+            android:paddingHorizontal="18dp">
+
+            <ImageView
+                android:layout_width="24dp"
+                android:layout_height="24dp"
+                android:contentDescription="@null"
+                android:src="@drawable/overlay_ic_volume" />
+
+            <TextView
+                android:id="@+id/express_listen_text"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:paddingStart="8dp"
+                android:paddingEnd="0dp"
+                android:text="Écouter"
+                android:textColor="@color/surface"
+                android:textSize="18sp"
+                android:textStyle="bold" />
+        </LinearLayout>
 
         <TextView
             android:id="@+id/express_undo_text"
             android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:text="Texte collé · ↩ Annuler"
-            android:textColor="@color/marker"
+            android:layout_height="52dp"
+            android:clickable="true"
+            android:contentDescription="Annuler le dernier collage"
+            android:focusable="false"
+            android:gravity="center"
+            android:paddingHorizontal="18dp"
+            android:text="↩ Annuler"
+            android:textColor="@color/emerald_ink"
             android:textSize="17sp"
             android:textStyle="bold" />
     </LinearLayout>

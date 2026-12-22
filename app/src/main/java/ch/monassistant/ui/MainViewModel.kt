@@ -3,6 +3,7 @@ package ch.monassistant.ui
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import ch.monassistant.BuildConfig
+import ch.monassistant.ai.PromptBuilder
 import ch.monassistant.core.contracts.AutoLearner
 import ch.monassistant.core.contracts.ExpressAssistantClient
 import ch.monassistant.core.contracts.GeminiKeyValidator
@@ -14,6 +15,7 @@ import ch.monassistant.core.contracts.ScreenContextProvider
 import ch.monassistant.core.contracts.SecureKeyStore
 import ch.monassistant.core.model.ApiKeyValidationResult
 import ch.monassistant.core.model.AppContextKind
+import ch.monassistant.core.model.DraftCheckStatus
 import ch.monassistant.core.model.DraftLanguage
 import ch.monassistant.core.model.DraftMessage
 import ch.monassistant.core.model.GeminiModelConfig
@@ -31,6 +33,7 @@ import ch.monassistant.core.model.VoiceUiEvent
 import ch.monassistant.core.runtime.LaunchIntents
 import ch.monassistant.core.runtime.MonAssistantRuntime
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -85,8 +88,22 @@ data class MainUiState(
     val isDemoPreviewMode: Boolean = false,
     val demoOnboardingCompleted: Boolean = false,
     val isCheckingUpdate: Boolean = false,
-    val updateCheckResult: UpdateCheckResult? = null
-)
+    val updateCheckResult: UpdateCheckResult? = null,
+    val reviewPhase: ReviewPhase = ReviewPhase.OFF,
+    val isProofreading: Boolean = false,
+    /** Il a dit « c'est bon » : l'écran doit coller (ou copier) le message, une seule fois. */
+    val shouldUseAcceptedDraft: Boolean = false
+) {
+    /** Un champ attend le texte dans une autre application. */
+    val canInsert: Boolean
+        get() = !isContextDismissed && activeContext.hasTargetField
+
+    /** L'écran d'où il vient montre un message auquel répondre. */
+    val hasReceivedMessage: Boolean
+        get() = canInsert &&
+            activeContext.kind in setOf(AppContextKind.EMAIL_REPLY, AppContextKind.WHATSAPP, AppContextKind.SMS) &&
+            (activeContext.preKeyboardText.isNotBlank() || activeContext.currentScreenText.isNotBlank())
+}
 
 class MainViewModel(
     private val keyStore: SecureKeyStore?,
@@ -118,6 +135,7 @@ class MainViewModel(
     private var activeLiveSession: LiveAssistantSession? = null
     private var sessionCollectionJob: Job? = null
     private var rewriteJob: Job? = null
+    private var reviewTimerJob: Job? = null
     private var draftOriginContext: ScreenContextSnapshot? = null
     private var pendingAutoStart: Boolean = false
     private var resumeMicAfterFallbackTts: Boolean = false
@@ -176,6 +194,7 @@ class MainViewModel(
                 val justFinished = wasKaraokeSpeaking && !karaoke.isSpeaking
                 wasKaraokeSpeaking = karaoke.isSpeaking
                 _uiState.update { it.copy(karaokeState = karaoke) }
+                if (justFinished) onReviewSpeechFinished()
                 if (justFinished && resumeMicAfterFallbackTts) {
                     resumeMicAfterFallbackTts = false
                     activeLiveSession?.setPaused(false)
@@ -413,6 +432,22 @@ class MainViewModel(
             dadOnboardingCompleted = true
         )
         saveProfileInternal(updated)
+
+        val state = _uiState.value
+        val canTalk = state.hasSavedApiKey && state.permissions.hasMic && state.isSoundEnabled
+        if (canTalk && liveSessionFactory != null) {
+            startVoiceSession()
+            activeLiveSession?.sendInstruction(PromptBuilder.buildFirstMeetingInstruction(updated))
+        }
+    }
+
+    /** « Lis-moi son message » : il lit mal ce qu'on lui écrit, pas seulement ce qu'il écrit. */
+    fun readReceivedMessage() {
+        if (!_uiState.value.hasReceivedMessage) return
+        val isTalking = activeLiveSession != null &&
+            _uiState.value.sessionState !in setOf(VoiceSessionState.IDLE, VoiceSessionState.ERROR)
+        if (!isTalking) startVoiceSession()
+        activeLiveSession?.sendInstruction(PromptBuilder.READ_RECEIVED_MESSAGE_INSTRUCTION)
     }
 
     fun resetDadOnboarding() {
@@ -447,35 +482,30 @@ class MainViewModel(
         _uiState.update { it.copy(isSoundEnabled = enabled) }
         activeLiveSession?.setMuted(!enabled)
         if (!enabled) {
+            // Sans le son, il ne peut plus entendre la question : la relecture redevient manuelle.
+            val phase = _uiState.value.reviewPhase
+            if (phase == ReviewPhase.READING || phase == ReviewPhase.ASKING) stopVoiceSession()
             karaokeReader?.stop()
         }
     }
 
-    fun startVoiceSession(initialDraftContext: DraftMessage? = null) {
+    fun startVoiceSession() = openVoiceSession(reviewedDraft = null)
+
+    /** Avec [reviewedDraft], le message reste affiché pendant qu'il dit ce qu'il veut changer. */
+    private fun openVoiceSession(reviewedDraft: DraftMessage?) {
         val currentState = _uiState.value
         val hasKey = keyStore?.hasApiKey() == true || currentState.hasSavedApiKey
         if (!hasKey) {
-            _uiState.update {
-                it.copy(
-                    assistantMode = AssistantScreenMode.CONVERSATION,
-                    sessionState = VoiceSessionState.ERROR,
-                    insertionFeedback = null,
-                    sessionErrorMessage = "Il me manque ma clé pour me connecter. Enzo peut l'ajouter : appui long sur « Mon Assistant »."
-                )
-            }
+            showCannotTalk(
+                "Il me manque ma clé pour me connecter. Enzo peut l'ajouter : appui long sur « Mon Assistant ».",
+                keepDraftVisible = reviewedDraft != null
+            )
             return
         }
 
         val factory = liveSessionFactory
         if (factory == null) {
-            _uiState.update {
-                it.copy(
-                    assistantMode = AssistantScreenMode.CONVERSATION,
-                    sessionState = VoiceSessionState.ERROR,
-                    insertionFeedback = null,
-                    sessionErrorMessage = "Le moteur vocal n'est pas encore prêt."
-                )
-            }
+            showCannotTalk("Le moteur vocal n'est pas encore prêt.", keepDraftVisible = reviewedDraft != null)
             return
         }
 
@@ -488,10 +518,11 @@ class MainViewModel(
         } else {
             currentState.activeContext
         }
-        val sessionContext = if (initialDraftContext != null) {
+        val sessionContext = if (reviewedDraft != null) {
             baseContext.copy(
-                existingDraft = initialDraftContext.body,
-                existingSubject = initialDraftContext.subject.orEmpty()
+                existingDraft = reviewedDraft.body,
+                existingSubject = reviewedDraft.subject.orEmpty(),
+                isReviewingDraft = true
             )
         } else {
             baseContext
@@ -502,7 +533,14 @@ class MainViewModel(
 
         _uiState.update {
             it.copy(
-                assistantMode = AssistantScreenMode.CONVERSATION,
+                assistantMode = if (reviewedDraft != null) {
+                    AssistantScreenMode.DRAFT_REVIEW
+                } else {
+                    AssistantScreenMode.CONVERSATION
+                },
+                reviewPhase = if (reviewedDraft != null) ReviewPhase.LISTENING else ReviewPhase.OFF,
+                isProofreading = false,
+                shouldUseAcceptedDraft = false,
                 sessionState = VoiceSessionState.CONNECTING,
                 audioLevel = 0f,
                 lastUserTranscript = "",
@@ -524,6 +562,7 @@ class MainViewModel(
             launch {
                 session.audioLevelFlow.collect { level ->
                     _uiState.update { it.copy(audioLevel = level.coerceIn(0f, 1f)) }
+                    if (level >= VOICE_ACTIVITY_LEVEL) restartListeningTimer()
                 }
             }
             launch {
@@ -539,11 +578,28 @@ class MainViewModel(
             memories = currentState.memories,
             startMuted = !currentState.isSoundEnabled
         )
+        restartListeningTimer()
+    }
+
+    private fun showCannotTalk(message: String, keepDraftVisible: Boolean) {
+        _uiState.update {
+            if (keepDraftVisible) {
+                it.copy(insertionFeedback = message, isFeedbackWarning = true, reviewPhase = ReviewPhase.OFF)
+            } else {
+                it.copy(
+                    assistantMode = AssistantScreenMode.CONVERSATION,
+                    sessionState = VoiceSessionState.ERROR,
+                    insertionFeedback = null,
+                    sessionErrorMessage = message
+                )
+            }
+        }
     }
 
     private suspend fun handleVoiceEvent(event: VoiceUiEvent) {
         when (event) {
             is VoiceUiEvent.TranscriptUser -> {
+                restartListeningTimer()
                 _uiState.update {
                     it.copy(
                         lastUserTranscript = event.text,
@@ -553,6 +609,9 @@ class MainViewModel(
             }
 
             is VoiceUiEvent.TranscriptAssistant -> {
+                // Pendant la lecture ou la question du téléphone, une seule voix parle.
+                if (_uiState.value.reviewPhase in SPEAKING_PHASES) return
+                restartListeningTimer()
                 _uiState.update {
                     it.copy(
                         lastAssistantMessage = event.text,
@@ -565,7 +624,7 @@ class MainViewModel(
                     activeLiveSession?.setPaused(true)
                     karaokeReader?.speak(
                         text = event.text,
-                        language = guessLanguage(event.text),
+                        language = DraftLanguage.guess(event.text),
                         rate = stateNow.profile.preferredSpeechRate
                     )
                 }
@@ -575,6 +634,15 @@ class MainViewModel(
                 _uiState.update {
                     it.copy(webVerificationQuery = event.query)
                 }
+            }
+
+            VoiceUiEvent.ProofreadingStarted -> {
+                _uiState.update { it.copy(isProofreading = true) }
+            }
+
+            VoiceUiEvent.DraftAccepted -> {
+                // Lancé à part : fermer la conversation annule la collecte en cours.
+                viewModelScope.launch { onDraftAcceptedByVoice() }
             }
 
             is VoiceUiEvent.ConnectionFallback -> {
@@ -587,11 +655,18 @@ class MainViewModel(
             }
 
             is VoiceUiEvent.SessionError -> {
+                val phase = _uiState.value.reviewPhase
+                // Coupure pendant la lecture : il n'a rien à savoir, une nouvelle connexion s'ouvrira après.
+                if (phase in SPEAKING_PHASES) return
                 _uiState.update {
                     it.copy(
                         sessionState = VoiceSessionState.ERROR,
                         sessionErrorMessage = event.message,
-                        webVerificationQuery = null
+                        webVerificationQuery = null,
+                        isProofreading = false,
+                        reviewPhase = ReviewPhase.OFF,
+                        insertionFeedback = if (phase == ReviewPhase.LISTENING) event.message else it.insertionFeedback,
+                        isFeedbackWarning = phase == ReviewPhase.LISTENING || it.isFeedbackWarning
                     )
                 }
             }
@@ -602,37 +677,172 @@ class MainViewModel(
         }
     }
 
-    private suspend fun onDraftProposed(draft: DraftMessage) {
-        // Stop active mic streaming so Karaoke TTS never triggers acoustic echo
+    private suspend fun onDraftProposed(proposed: DraftMessage) {
         rewriteJob?.cancel()
         rewriteJob = null
-        stopActiveSessionOnly()
+        resumeMicAfterFallbackTts = false
         draftOriginContext = _uiState.value.activeContext
+
+        // Pendant une retouche, « l'objet n'a pas changé » arrive souvent comme un objet absent.
+        val previous = _uiState.value.currentDraft
+            ?.takeIf { _uiState.value.reviewPhase != ReviewPhase.OFF }
+        val draft = if (proposed.subject == null && previous?.subject != null) {
+            proposed.copy(subject = previous.subject)
+        } else {
+            proposed
+        }
 
         runCatching { memoryRepository?.saveRecentDraft(draft) }
         val updatedDrafts = listOf(draft) + _uiState.value.recentDrafts.filterNot { it.id == draft.id }
+        val willRead = _uiState.value.isSoundEnabled && karaokeReader != null
+        // Micro en pause pendant la lecture (sinon il s'entendrait lui-même), conversation gardée ouverte.
+        if (willRead) activeLiveSession?.setPaused(true)
 
         _uiState.update {
             it.copy(
                 currentDraft = draft,
-                previousDraftBeforeRewrite = null,
+                previousDraftBeforeRewrite = previous?.takeIf { old -> old.body != draft.body },
                 rewritingAction = null,
                 recentDrafts = updatedDrafts.take(10),
                 assistantMode = AssistantScreenMode.DRAFT_REVIEW,
-                sessionState = VoiceSessionState.IDLE,
                 audioLevel = 0f,
                 webVerificationQuery = null,
+                isProofreading = false,
                 lastAssistantMessage = draft.spokenSummary.orEmpty().ifBlank { it.lastAssistantMessage },
                 insertionFeedback = null
             )
         }
 
-        if (_uiState.value.isSoundEnabled) {
-            karaokeReader?.speak(
-                text = buildDraftSpokenText(draft),
-                language = draft.language,
-                rate = _uiState.value.profile.preferredSpeechRate
-            )
+        if (willRead) {
+            startReviewReading(draft)
+        } else {
+            viewModelScope.launch { stopVoiceSession() }
+        }
+    }
+
+    // --- Relecture à deux : lire, demander, écouter ---
+
+    private fun startReviewReading(draft: DraftMessage, startCharIndex: Int = 0) {
+        reviewTimerJob?.cancel()
+        _uiState.update { it.copy(reviewPhase = ReviewPhase.READING) }
+        val rate = _uiState.value.profile.preferredSpeechRate
+        val text = buildDraftSpokenText(draft)
+        if (startCharIndex > 0) {
+            karaokeReader?.speakFrom(text, startCharIndex, draft.language, rate)
+        } else {
+            karaokeReader?.speak(text, draft.language, rate)
+        }
+        guardAgainstSilentVoice(ReviewPhase.READING)
+    }
+
+    private fun onReviewSpeechFinished() {
+        when (_uiState.value.reviewPhase) {
+            ReviewPhase.READING -> askClosingQuestion()
+            ReviewPhase.ASKING -> listenForAnswer()
+            ReviewPhase.PASTING -> useAcceptedDraft()
+            ReviewPhase.OFF, ReviewPhase.LISTENING -> Unit
+        }
+    }
+
+    private fun askClosingQuestion() {
+        val draft = _uiState.value.currentDraft ?: return
+        val language = reviewLanguage(draft)
+        _uiState.update { it.copy(reviewPhase = ReviewPhase.ASKING) }
+        karaokeReader?.speak(
+            text = ReviewSpeech.closingQuestion(draft, language),
+            language = language,
+            rate = _uiState.value.profile.preferredSpeechRate
+        )
+        guardAgainstSilentVoice(ReviewPhase.ASKING)
+    }
+
+    private fun listenForAnswer() {
+        val session = activeLiveSession
+        val sessionState = session?.stateFlow?.value
+        if (session == null || sessionState == VoiceSessionState.IDLE || sessionState == VoiceSessionState.ERROR) {
+            openVoiceSession(reviewedDraft = _uiState.value.currentDraft)
+            return
+        }
+        _uiState.update { it.copy(reviewPhase = ReviewPhase.LISTENING) }
+        session.setPaused(false)
+        restartListeningTimer()
+    }
+
+    /** Voix du téléphone absente ou muette : on passe à la suite au lieu de rester bloqué. */
+    private fun guardAgainstSilentVoice(phase: ReviewPhase) {
+        reviewTimerJob?.cancel()
+        reviewTimerJob = viewModelScope.launch {
+            delay(SILENT_VOICE_TIMEOUT_MS)
+            if (_uiState.value.reviewPhase == phase && !_uiState.value.karaokeState.isSpeaking) {
+                if (phase == ReviewPhase.PASTING) useAcceptedDraft() else listenForAnswer()
+            }
+        }
+    }
+
+    /** Il ne répond pas : le micro se ferme tout seul, le message reste affiché avec ses boutons. */
+    private fun restartListeningTimer() {
+        if (_uiState.value.reviewPhase != ReviewPhase.LISTENING) return
+        reviewTimerJob?.cancel()
+        reviewTimerJob = viewModelScope.launch {
+            var isBusy = true
+            while (isBusy) {
+                delay(REVIEW_SILENCE_TIMEOUT_MS)
+                val state = _uiState.value
+                if (state.reviewPhase != ReviewPhase.LISTENING) return@launch
+                isBusy = state.sessionState in BUSY_STATES || state.karaokeState.isSpeaking || state.isProofreading
+            }
+            stopVoiceSession()
+        }
+    }
+
+    private fun onDraftAcceptedByVoice() {
+        val state = _uiState.value
+        val draft = state.currentDraft ?: return
+        if (state.reviewPhase != ReviewPhase.LISTENING) return
+        val language = reviewLanguage(draft)
+        stopVoiceSession()
+        _uiState.update { it.copy(reviewPhase = ReviewPhase.PASTING) }
+        if (!state.isSoundEnabled || karaokeReader == null) {
+            useAcceptedDraft()
+            return
+        }
+        karaokeReader.speak(
+            text = ReviewSpeech.accepted(willPaste = state.canInsert, language = language),
+            language = language,
+            rate = state.profile.preferredSpeechRate
+        )
+        guardAgainstSilentVoice(ReviewPhase.PASTING)
+    }
+
+    private fun useAcceptedDraft() {
+        reviewTimerJob?.cancel()
+        _uiState.update { it.copy(reviewPhase = ReviewPhase.OFF, shouldUseAcceptedDraft = true) }
+    }
+
+    fun consumeAcceptedDraft() {
+        _uiState.update { it.copy(shouldUseAcceptedDraft = false) }
+    }
+
+    /** Sa langue à lui, sauf si un doute est formulé dans la langue du message. */
+    private fun reviewLanguage(draft: DraftMessage): DraftLanguage {
+        if (draft.checks.any { it.status == DraftCheckStatus.TO_CONFIRM }) return draft.language
+        return DraftLanguage.guess(_uiState.value.lastUserTranscript)
+    }
+
+    /** Lecture demandée d'un geste : elle garde la conversation ouverte s'il y en a une. */
+    private fun readDraftOnRequest(draft: DraftMessage, startCharIndex: Int = 0) {
+        val session = activeLiveSession
+        if (session != null && _uiState.value.reviewPhase != ReviewPhase.OFF && _uiState.value.isSoundEnabled) {
+            session.setPaused(true)
+            startReviewReading(draft, startCharIndex)
+            return
+        }
+        if (session != null) stopVoiceSession()
+        val rate = _uiState.value.profile.preferredSpeechRate
+        if (startCharIndex > 0) {
+            karaokeReader?.speakFrom(buildDraftSpokenText(draft), startCharIndex, draft.language, rate)
+        } else {
+            karaokeReader?.speak(buildDraftSpokenText(draft), draft.language, rate)
         }
     }
 
@@ -644,13 +854,16 @@ class MainViewModel(
 
     fun stopVoiceSession() {
         resumeMicAfterFallbackTts = false
+        reviewTimerJob?.cancel()
         stopActiveSessionOnly()
         _uiState.update {
             it.copy(
                 sessionState = VoiceSessionState.IDLE,
                 audioLevel = 0f,
                 webVerificationQuery = null,
-                isFallbackActive = false
+                isFallbackActive = false,
+                isProofreading = false,
+                reviewPhase = ReviewPhase.OFF
             )
         }
     }
@@ -658,8 +871,8 @@ class MainViewModel(
     fun onAppBackgrounded() {
         rewriteJob?.cancel()
         rewriteJob = null
-        karaokeReader?.stop()
         stopVoiceSession()
+        karaokeReader?.stop()
         _uiState.update { it.copy(rewritingAction = null) }
     }
 
@@ -667,8 +880,8 @@ class MainViewModel(
         rewriteJob?.cancel()
         rewriteJob = null
         draftOriginContext = null
-        karaokeReader?.stop()
         stopVoiceSession()
+        karaokeReader?.stop()
         sessionEditHints.clear()
         _uiState.update {
             it.copy(
@@ -710,13 +923,11 @@ class MainViewModel(
     fun toggleKaraokePlayback() {
         val draft = _uiState.value.currentDraft ?: return
         if (_uiState.value.karaokeState.isSpeaking) {
+            // Il coupe la voix : on ne le relance pas avec une question.
+            stopVoiceSession()
             karaokeReader?.stop()
         } else {
-            karaokeReader?.speak(
-                text = buildDraftSpokenText(draft),
-                language = draft.language,
-                rate = _uiState.value.profile.preferredSpeechRate
-            )
+            readDraftOnRequest(draft)
         }
     }
 
@@ -732,12 +943,7 @@ class MainViewModel(
             }
             return
         }
-        karaokeReader?.speakFrom(
-            fullText = buildDraftSpokenText(draft),
-            startCharIndex = charOffset.coerceAtLeast(0),
-            language = draft.language,
-            rate = stateNow.profile.preferredSpeechRate
-        )
+        readDraftOnRequest(draft, charOffset.coerceAtLeast(0))
     }
 
     fun quickRewriteDraft(action: QuickRewriteAction) {
@@ -760,6 +966,8 @@ class MainViewModel(
             return
         }
 
+        // La conversation ouverte ne connaît pas cette retouche : une nouvelle s'ouvrira avec le bon texte.
+        stopVoiceSession()
         karaokeReader?.stop()
         rewriteJob?.cancel()
         sessionEditHints.add(action.labelFr)
@@ -818,13 +1026,7 @@ class MainViewModel(
                             isFeedbackWarning = false
                         )
                     }
-                    if (_uiState.value.isSoundEnabled) {
-                        karaokeReader?.speak(
-                            text = buildDraftSpokenText(safeRewritten),
-                            language = safeRewritten.language,
-                            rate = _uiState.value.profile.preferredSpeechRate
-                        )
-                    }
+                    readThenAsk(safeRewritten)
                 },
                 onFailure = {
                     val friendlyError = "Je n'ai pas pu modifier le message, ton texte est intact."
@@ -851,6 +1053,7 @@ class MainViewModel(
         val previous = _uiState.value.previousDraftBeforeRewrite ?: return
         rewriteJob?.cancel()
         rewriteJob = null
+        stopVoiceSession()
         karaokeReader?.stop()
         _uiState.update {
             it.copy(
@@ -861,17 +1064,25 @@ class MainViewModel(
                 isFeedbackWarning = false
             )
         }
-        if (_uiState.value.isSoundEnabled) {
-            karaokeReader?.speak(
-                text = buildDraftSpokenText(previous),
-                language = previous.language,
-                rate = _uiState.value.profile.preferredSpeechRate
-            )
+        readThenAsk(previous)
+    }
+
+    private fun readThenAsk(draft: DraftMessage) {
+        val state = _uiState.value
+        if (!state.isSoundEnabled) return
+        if (!isDemoDraft(draft) && state.permissions.hasMic) {
+            startReviewReading(draft)
+        } else {
+            readDraftOnRequest(draft)
         }
     }
 
     fun onDraftUsedByCopyOrShare() {
         val draft = _uiState.value.currentDraft ?: return
+        if (_uiState.value.reviewPhase != ReviewPhase.OFF) {
+            stopVoiceSession()
+            karaokeReader?.stop()
+        }
         triggerAutoLearning(draft)
     }
 
@@ -909,8 +1120,16 @@ class MainViewModel(
     }
 
     fun modifyDraftByVoice() {
-        val draft = _uiState.value.currentDraft
-        startVoiceSession(initialDraftContext = draft)
+        val draft = _uiState.value.currentDraft ?: return startVoiceSession()
+        val phase = _uiState.value.reviewPhase
+        if (phase in SPEAKING_PHASES && activeLiveSession != null) {
+            // Il n'attend pas la fin de la lecture : la conversation est déjà ouverte.
+            _uiState.update { it.copy(reviewPhase = ReviewPhase.LISTENING) }
+            karaokeReader?.stop()
+            listenForAnswer()
+        } else {
+            openVoiceSession(reviewedDraft = draft)
+        }
     }
 
     fun scheduleBackgroundInsert() {
@@ -1044,12 +1263,6 @@ class MainViewModel(
         }
     }
 
-    private fun guessLanguage(text: String): DraftLanguage {
-        val lower = text.lowercase()
-        val ptSignals = listOf("obrigado", "olá", "não", "você", "mensagem", "escrever", "posso", "queres")
-        return if (ptSignals.any { lower.contains(it) }) DraftLanguage.PORTUGUESE else DraftLanguage.FRENCH
-    }
-
     fun clearRecentDrafts() {
         viewModelScope.launch {
             runCatching { memoryRepository?.clearRecentDrafts() }
@@ -1116,6 +1329,13 @@ class MainViewModel(
     }
 
     companion object {
+        private const val REVIEW_SILENCE_TIMEOUT_MS = 14_000L
+        private const val SILENT_VOICE_TIMEOUT_MS = 6_000L
+        private const val VOICE_ACTIVITY_LEVEL = 0.18f
+        private val SPEAKING_PHASES = setOf(ReviewPhase.READING, ReviewPhase.ASKING, ReviewPhase.PASTING)
+        private val BUSY_STATES =
+            setOf(VoiceSessionState.CONNECTING, VoiceSessionState.THINKING, VoiceSessionState.SPEAKING)
+
         const val SUBJECT_PREFIX = "Objet : "
         const val SUBJECT_BODY_SEPARATOR = ".\n\n"
 

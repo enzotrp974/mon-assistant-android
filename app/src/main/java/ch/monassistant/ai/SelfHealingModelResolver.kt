@@ -3,6 +3,7 @@ package ch.monassistant.ai
 import ch.monassistant.core.contracts.GeminiKeyValidator
 import ch.monassistant.core.contracts.ModelSelfHealer
 import ch.monassistant.core.contracts.SecureKeyStore
+import ch.monassistant.core.model.GeminiModelConfig
 import ch.monassistant.core.model.UpdateCheckResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -45,14 +46,18 @@ class SelfHealingModelResolver(
 
         val current = keyStore.getModelConfig()
         val ageMs = clockMs() - current.lastModelRefreshMs
-        if (current.lastModelRefreshMs > 0L && ageMs in 0 until MODEL_REFRESH_INTERVAL_MS) {
+        val usesRetiredModel = GeminiModelConfig.isRetired(current.liveModel) ||
+            GeminiModelConfig.isRetired(current.fastModel)
+        if (!usesRetiredModel && current.lastModelRefreshMs > 0L && ageMs in 0 until MODEL_REFRESH_INTERVAL_MS) {
             return false
         }
 
         return healMutex.withLock {
             val recheck = keyStore.getModelConfig()
             val recheckAge = clockMs() - recheck.lastModelRefreshMs
-            if (recheck.lastModelRefreshMs > 0L && recheckAge in 0 until MODEL_REFRESH_INTERVAL_MS) {
+            if (recheck.lastModelRefreshMs != current.lastModelRefreshMs &&
+                recheckAge in 0 until MODEL_REFRESH_INTERVAL_MS
+            ) {
                 return@withLock false
             }
             discoverAndSaveModels(apiKey)

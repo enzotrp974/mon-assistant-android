@@ -44,7 +44,8 @@ class MonAssistantApp : Application() {
                 keyStore = keyStore,
                 contactsLookup = contactsLookup,
                 memoryRepository = memoryRepository,
-                modelSelfHealer = modelSelfHealer
+                modelSelfHealer = modelSelfHealer,
+                proofreader = expressClient
             )
         }
 

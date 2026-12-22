@@ -27,6 +27,26 @@ enum class DraftLanguage(val bcp47: String, val displayName: String) {
                 FRENCH
             }
         }
+
+        private val portugueseWords = setOf(
+            "não", "nao", "você", "olá", "obrigado", "obrigada", "muito", "está", "estou", "uma", "para", "com",
+            "amanhã", "quero", "posso", "queres", "bom", "boa", "dia", "isso", "mensagem", "escrever", "hoje",
+            "ele", "ela", "que", "eu", "por", "os", "do", "da"
+        )
+        private val frenchWords = setOf(
+            "je", "tu", "le", "la", "les", "est", "bonjour", "pour", "une", "des", "vous", "avec", "dans", "sur",
+            "que", "et", "c", "j", "merci", "pas", "on", "il", "elle", "mon", "ma"
+        )
+
+        /** Français par défaut : il n'écrit en portugais que rarement. */
+        fun guess(text: String): DraftLanguage {
+            val words = text.lowercase().split(Regex("[^\\p{L}]+"))
+            return if (words.count { it in portugueseWords } > words.count { it in frenchWords }) {
+                PORTUGUESE
+            } else {
+                FRENCH
+            }
+        }
     }
 }
 
@@ -51,7 +71,9 @@ data class ScreenContextSnapshot(
     val hasEmptySubjectField: Boolean = false,
     val isSensitive: Boolean = false,
     val capturedAtMs: Long = 0L,
-    val recentNotifications: List<NotificationSnippet> = emptyList()
+    val recentNotifications: List<NotificationSnippet> = emptyList(),
+    /** Vrai quand [existingDraft] est le message affiché à l'écran, que l'utilisateur veut retoucher. */
+    val isReviewingDraft: Boolean = false
 ) {
     val hasTargetField: Boolean
         get() = packageName.isNotBlank() && kind != AppContextKind.STANDALONE && !isSensitive
@@ -65,7 +87,31 @@ data class DraftMessage(
     val language: DraftLanguage = DraftLanguage.FRENCH,
     val spokenSummary: String? = null,
     val targetPackage: String? = null,
-    val createdAtMs: Long = System.currentTimeMillis()
+    val createdAtMs: Long = System.currentTimeMillis(),
+    val checks: List<DraftCheck> = emptyList()
+)
+
+@Serializable
+enum class DraftCheckStatus {
+    /** Retrouvé tel quel par une vraie recherche internet. */
+    VERIFIED,
+
+    /** Orthographe corrigée dans le texte d'après une vraie recherche internet. */
+    CORRECTED,
+
+    /** L'assistant a un doute : à faire confirmer à voix haute. */
+    TO_CONFIRM,
+
+    /** La vérification n'a pas pu se faire (pas de réseau, réponse trop lente). */
+    NOT_CHECKED
+}
+
+/** Un nom, une adresse ou une date du message, avec ce que l'assistant en sait vraiment. */
+@Serializable
+data class DraftCheck(
+    val label: String,
+    val status: DraftCheckStatus,
+    val detail: String = ""
 )
 
 @Serializable
@@ -126,6 +172,12 @@ sealed interface VoiceUiEvent {
     data class WebVerificationStarted(val query: String) : VoiceUiEvent
     data class ConnectionFallback(val reason: String) : VoiceUiEvent
     data class SessionError(val message: String) : VoiceUiEvent
+
+    /** Le brouillon est écrit ; ses noms, adresses et dates sont en cours de vérification. */
+    data object ProofreadingStarted : VoiceUiEvent
+
+    /** L'utilisateur a dit à voix haute que le message lui convient. */
+    data object DraftAccepted : VoiceUiEvent
 }
 
 data class KaraokeState(
@@ -133,7 +185,9 @@ data class KaraokeState(
     val text: String = "",
     val language: DraftLanguage = DraftLanguage.FRENCH,
     val highlightStart: Int = -1,
-    val highlightEnd: Int = -1
+    val highlightEnd: Int = -1,
+    /** Vrai seulement si la voix est allée jusqu'au bout, sans être coupée ni échouer. */
+    val completedNaturally: Boolean = false
 )
 
 @Serializable
@@ -154,9 +208,18 @@ data class GeminiModelConfig(
     val lastModelRefreshMs: Long = 0L
 ) {
     companion object {
-        const val DEFAULT_LIVE_MODEL = "models/gemini-2.5-flash-native-audio-preview-09-2025"
-        const val DEFAULT_FAST_MODEL = "gemini-2.5-flash"
+        const val DEFAULT_LIVE_MODEL = "models/gemini-live-1"
+        const val DEFAULT_FAST_MODEL = "gemini-3.8-flash"
         const val DEFAULT_VOICE_NAME = "Aoede"
+
+        /** Modèles arrêtés ou sur le départ chez Google, encore présents dans d'anciennes installations. */
+        private val RETIRED_MODEL_PREFIXES = listOf("gemini-1.5", "gemini-2.0", "gemini-2.5")
+
+        fun isRetired(model: String): Boolean {
+            val short = model.trim().removePrefix("models/").lowercase()
+            return RETIRED_MODEL_PREFIXES.any { short.startsWith(it) }
+        }
+
         val SUPPORTED_VOICES = listOf("Aoede", "Kore", "Puck", "Charon", "Fenrir")
     }
 }

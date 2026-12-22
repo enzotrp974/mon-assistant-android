@@ -104,6 +104,18 @@ interface ExpressAssistantClient {
     ): Result<DraftMessage> = Result.failure(UnsupportedOperationException("Réécriture rapide indisponible"))
 }
 
+/** Seconde lecture d'un brouillon : noms, adresses et dates vérifiés avant d'être lus à voix haute. */
+interface DraftProofreader {
+    fun needsWebCheck(draft: DraftMessage, profile: UserProfile, memories: List<MemoryEntry>): Boolean
+
+    suspend fun proofread(
+        draft: DraftMessage,
+        spokenByUser: String,
+        profile: UserProfile,
+        memories: List<MemoryEntry>
+    ): DraftMessage
+}
+
 interface LiveAssistantSession {
     val stateFlow: StateFlow<VoiceSessionState>
     val eventsFlow: SharedFlow<VoiceUiEvent>
@@ -118,6 +130,9 @@ interface LiveAssistantSession {
     )
 
     fun sendTextTurn(text: String)
+
+    /** Consigne de l'application (jamais montrée comme une phrase de l'utilisateur). */
+    fun sendInstruction(text: String) = Unit
     fun setMuted(muted: Boolean)
     fun setPaused(paused: Boolean)
     fun stop()

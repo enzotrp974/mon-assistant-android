@@ -105,7 +105,7 @@ class GeminiApiKeyValidator(
     )
 
     companion object {
-        private const val MODELS_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models"
+        private val MODELS_ENDPOINT = GeminiEndpoints.models
         private const val MAX_MODEL_PAGES = 5
 
         internal fun buildModelsPageUrl(pageToken: String?): String {
@@ -133,10 +133,12 @@ class GeminiApiKeyValidator(
         )
 
         private val FAST_PRIORITY = listOf(
+            "gemini-3.8-flash",
             "gemini-4-hydrogen",
+            "gemini-3.6-flash",
+            "gemini-3.5-flash",
             "gemini-2.5-flash",
-            "gemini-2.0-flash",
-            "gemini-1.5-flash"
+            "gemini-2.0-flash"
         )
 
         private val json = Json { ignoreUnknownKeys = true }
@@ -179,7 +181,9 @@ class GeminiApiKeyValidator(
                     it.equals("bidiGenerateContent", ignoreCase = true)
                 }
             }
-            val pool = if (bidiCapable.isNotEmpty()) bidiCapable else models
+            // Les variantes « translate » ne font que traduire : elles n'ont ni outils ni conversation.
+            val pool = (if (bidiCapable.isNotEmpty()) bidiCapable else models)
+                .filterNot { it.name.contains("translate", ignoreCase = true) }
 
             for (preferred in LIVE_PRIORITY) {
                 val match = pool.firstOrNull { model ->
@@ -191,7 +195,7 @@ class GeminiApiKeyValidator(
                 }
             }
 
-            val anyBidi = bidiCapable.firstOrNull()
+            val anyBidi = bidiCapable.firstOrNull { !it.name.contains("translate", ignoreCase = true) }
             if (anyBidi != null) {
                 return LiveProtocolParser.normalizeLiveModelName(anyBidi.name)
             }

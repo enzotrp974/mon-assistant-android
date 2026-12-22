@@ -1,15 +1,20 @@
 package ch.monassistant.ai
 
 import ch.monassistant.core.contracts.ExpressAssistantClient
+import ch.monassistant.core.contracts.DraftProofreader
 import ch.monassistant.core.contracts.ModelSelfHealer
 import ch.monassistant.core.contracts.SecureKeyStore
+import ch.monassistant.core.model.DraftCheck
+import ch.monassistant.core.model.DraftCheckStatus
 import ch.monassistant.core.model.DraftLanguage
 import ch.monassistant.core.model.DraftMessage
+import ch.monassistant.core.model.GeminiModelConfig
 import ch.monassistant.core.model.MemoryEntry
 import ch.monassistant.core.model.QuickRewriteAction
 import ch.monassistant.core.model.ScreenContextSnapshot
 import ch.monassistant.core.model.UserProfile
 import java.util.UUID
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -104,7 +109,12 @@ class GeminiRestExpressClient(
     private val keyStore: SecureKeyStore,
     private val httpClient: OkHttpClient = defaultOkHttpClient(),
     private val modelSelfHealer: ModelSelfHealer? = null
-) : ExpressAssistantClient {
+) : ExpressAssistantClient, DraftProofreader {
+
+    /** La relecture ne doit jamais faire attendre plus longtemps que ce qu'un humain accepte. */
+    private val proofreadClient by lazy {
+        httpClient.newBuilder().callTimeout(PROOFREAD_TIMEOUT_SECONDS, TimeUnit.SECONDS).build()
+    }
 
     override suspend fun transformAudio(
         pcm16kBytes: ByteArray,
@@ -172,91 +182,139 @@ class GeminiRestExpressClient(
         }
     }
 
+    override fun needsWebCheck(
+        draft: DraftMessage,
+        profile: UserProfile,
+        memories: List<MemoryEntry>
+    ): Boolean = DraftProofreading.needsWebCheck(draft, profile, memories)
+
+    /**
+     * Seconde lecture avec Google Search. Ne lève jamais d'erreur : en cas d'échec, le brouillon
+     * revient intact et l'absence de vérification est dite clairement.
+     */
+    override suspend fun proofread(
+        draft: DraftMessage,
+        spokenByUser: String,
+        profile: UserProfile,
+        memories: List<MemoryEntry>
+    ): DraftMessage {
+        val dateChecks = DateCoherence.check(draft.body)
+        if (!needsWebCheck(draft, profile, memories)) {
+            return draft.copy(checks = DraftProofreading.mergeChecks(dateChecks, draft.checks))
+        }
+
+        val userParts = buildJsonArray {
+            add(buildJsonObject {
+                put("text", PromptBuilder.buildProofreadPrompt(draft, spokenByUser, profile, memories))
+            })
+        }
+        val reviewed = requestGenerateContent(
+            systemInstruction = "Tu es un relecteur rigoureux. Tu réponds uniquement par un objet JSON valide.",
+            userParts = userParts,
+            client = proofreadClient
+        ).getOrNull()?.let { body ->
+            DraftProofreading.applyReview(
+                draft = draft,
+                rawReview = extractCandidateText(body),
+                hasSearchEvidence = hasSearchEvidence(body)
+            )
+        }
+        val result = reviewed ?: draft.copy(
+            checks = draft.checks + DraftCheck(
+                label = "Noms et adresses",
+                status = DraftCheckStatus.NOT_CHECKED,
+                detail = "pas vérifiés sur internet"
+            )
+        )
+        return result.copy(checks = DraftProofreading.mergeChecks(dateChecks, result.checks))
+    }
+
     private suspend fun executeGenerateContent(
         systemInstruction: String,
         userParts: JsonArray,
         useGoogleSearch: Boolean = true,
+        expectJson: Boolean = false
+    ): Result<String> {
+        return requestGenerateContent(systemInstruction, userParts, useGoogleSearch, expectJson)
+            .mapCatching { body ->
+                val extracted = extractCandidateText(body)
+                check(extracted.isNotBlank()) { "Je n'ai rien entendu de compréhensible, réessaie." }
+                if (expectJson) extracted else cleanExpressOutput(extracted)
+            }
+    }
+
+    /** Renvoie la réponse brute de Google, avec les preuves de recherche. */
+    private suspend fun requestGenerateContent(
+        systemInstruction: String,
+        userParts: JsonArray,
+        useGoogleSearch: Boolean = true,
         expectJson: Boolean = false,
-        allowModelHealRetry: Boolean = true
+        client: OkHttpClient = httpClient
     ): Result<String> = withContext(Dispatchers.IO) {
         val apiKey = keyStore.getApiKey().trim()
         if (apiKey.isBlank()) {
             return@withContext Result.failure(IllegalStateException("Clé API Gemini manquante."))
         }
 
-        val modelId = keyStore.getModelConfig().fastModel.trim().removePrefix("models/")
-            .ifBlank { ch.monassistant.core.model.GeminiModelConfig.DEFAULT_FAST_MODEL }
-        val url = "https://generativelanguage.googleapis.com/v1beta/models/$modelId:generateContent"
-
-        val requestPayload = buildJsonObject {
-            put("systemInstruction", buildJsonObject {
-                put("parts", buildJsonArray {
-                    add(buildJsonObject {
-                        put("text", systemInstruction)
+        fun call(withTuning: Boolean): Pair<Int, String> {
+            val modelId = keyStore.getModelConfig().fastModel.trim().removePrefix("models/")
+                .ifBlank { GeminiModelConfig.DEFAULT_FAST_MODEL }
+            val payload = buildJsonObject {
+                put("systemInstruction", buildJsonObject {
+                    put("parts", buildJsonArray {
+                        add(buildJsonObject { put("text", systemInstruction) })
                     })
                 })
-            })
-            put("contents", buildJsonArray {
-                add(buildJsonObject {
-                    put("role", "user")
-                    put("parts", userParts)
-                })
-            })
-            if (useGoogleSearch) {
-                put("tools", buildJsonArray {
+                put("contents", buildJsonArray {
                     add(buildJsonObject {
-                        put("googleSearch", buildJsonObject {})
+                        put("role", "user")
+                        put("parts", userParts)
                     })
+                })
+                if (useGoogleSearch) {
+                    put("tools", buildJsonArray {
+                        add(buildJsonObject { put("googleSearch", buildJsonObject {}) })
+                    })
+                }
+                put("generationConfig", buildJsonObject {
+                    if (withTuning && !GeminiModelConfig.isRetired(modelId)) {
+                        // « low » : le niveau de réflexion le plus rapide admis par les modèles actuels.
+                        put("thinkingConfig", buildJsonObject { put("thinkingLevel", "low") })
+                    }
+                    if (expectJson) put("responseMimeType", "application/json")
                 })
             }
-            put("generationConfig", buildJsonObject {
-                put("temperature", 0.2)
-                if (expectJson) {
-                    put("responseMimeType", "application/json")
-                }
-            })
+            val request = Request.Builder()
+                .url(GeminiEndpoints.generateContent(modelId))
+                .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+                .header("x-goog-api-key", apiKey)
+                .build()
+            return client.newCall(request).execute().use { it.code to it.body?.string().orEmpty() }
         }
 
-        val request = Request.Builder()
-            .url(url)
-            .post(requestPayload.toString().toRequestBody(JSON_MEDIA_TYPE))
-            .header("x-goog-api-key", apiKey)
-            .build()
-
         try {
-            httpClient.newCall(request).execute().use { response ->
-                val body = response.body?.string().orEmpty()
-                if (!response.isSuccessful) {
-                    if (allowModelHealRetry && (response.code == 404 || response.code == 400)) {
-                        val healed = modelSelfHealer?.healAfterModelError("${response.code} $body") == true
-                        if (healed) {
-                            return@withContext executeGenerateContent(
-                                systemInstruction = systemInstruction,
-                                userParts = userParts,
-                                useGoogleSearch = useGoogleSearch,
-                                expectJson = expectJson,
-                                allowModelHealRetry = false
-                            )
-                        }
-                    }
-                    val msg = when (response.code) {
-                        400, 401, 403 -> "Clé API Gemini invalide ou expirée (${response.code})."
-                        429 -> "Limite de quota Gemini atteinte (429), réessaie dans un instant."
-                        else -> "Erreur Gemini (${response.code})."
-                    }
-                    return@withContext Result.failure(IllegalStateException(msg))
-                }
-
-                val extracted = extractCandidateText(body)
-                if (extracted.isBlank()) {
-                    Result.failure(IllegalStateException("Je n'ai rien entendu de compréhensible, réessaie."))
-                } else {
-                    Result.success(if (expectJson) extracted else cleanExpressOutput(extracted))
-                }
+            var (code, body) = call(withTuning = true)
+            val keyRefused = isKeyRefusal(code, body)
+            if (code == 400 && !keyRefused) {
+                // Un modèle peut refuser un réglage facultatif : on réessaie sans, avant de changer de modèle.
+                call(withTuning = false).let { code = it.first; body = it.second }
+            }
+            if ((code == 400 || code == 404) && !keyRefused &&
+                modelSelfHealer?.healAfterModelError("$code $body") == true
+            ) {
+                call(withTuning = false).let { code = it.first; body = it.second }
+            }
+            when {
+                code in 200..299 -> Result.success(body)
+                isKeyRefusal(code, body) -> Result.failure(IllegalStateException("Clé API Gemini refusée ($code)."))
+                code == 429 -> Result.failure(IllegalStateException("Quota Gemini atteint (429)."))
+                else -> Result.failure(IllegalStateException("Erreur Gemini ($code)."))
             }
         } catch (_: IOException) {
             Result.failure(IOException("Pas de connexion internet pour le moment."))
-        } catch (_: Throwable) {
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
             Result.failure(IllegalStateException("Impossible de préparer le texte pour le moment."))
         }
     }
@@ -264,6 +322,19 @@ class GeminiRestExpressClient(
     companion object {
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private val json = Json { ignoreUnknownKeys = true; isLenient = true }
+        private const val PROOFREAD_TIMEOUT_SECONDS = 9L
+
+        internal fun isKeyRefusal(code: Int, body: String): Boolean =
+            code == 401 || code == 403 || (code == 400 && body.contains("API key", ignoreCase = true))
+
+        /** Vrai si Google atteste une recherche réelle, indépendamment de ce que le modèle affirme. */
+        internal fun hasSearchEvidence(rawJson: String): Boolean {
+            val root = runCatching { json.parseToJsonElement(rawJson).jsonObject }.getOrNull() ?: return false
+            val candidate = (root["candidates"] as? JsonArray)?.firstOrNull() as? JsonObject ?: return false
+            val grounding = candidate["groundingMetadata"] as? JsonObject ?: return false
+            return listOf("groundingChunks", "webSearchQueries")
+                .any { (grounding[it] as? JsonArray)?.isNotEmpty() == true }
+        }
 
         internal fun parseRewrittenDraft(
             rawText: String,
@@ -302,7 +373,8 @@ class GeminiRestExpressClient(
                 subject = newSubject,
                 body = newBody,
                 language = newLanguage,
-                createdAtMs = System.currentTimeMillis()
+                createdAtMs = System.currentTimeMillis(),
+                checks = original.checks.filter { it.label in newBody || it.label in newSubject.orEmpty() }
             )
         }
 

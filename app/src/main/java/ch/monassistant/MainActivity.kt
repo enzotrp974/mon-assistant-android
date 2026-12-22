@@ -17,6 +17,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import ch.monassistant.core.model.DraftMessage
 import ch.monassistant.core.runtime.LaunchIntents
 import ch.monassistant.core.runtime.MonAssistantRuntime
 import ch.monassistant.ui.AppRoute
@@ -54,6 +55,13 @@ class MainActivity : ComponentActivity() {
                     if (uiState.shouldFinishToTargetApp) {
                         viewModel.consumeFinishToTargetApp()
                         moveTaskToBack(true)
+                    }
+                }
+
+                LaunchedEffect(uiState.shouldUseAcceptedDraft) {
+                    if (uiState.shouldUseAcceptedDraft) {
+                        viewModel.consumeAcceptedDraft()
+                        handleDraftAcceptedByVoice(canInsert = uiState.canInsert)
                     }
                 }
 
@@ -102,7 +110,8 @@ class MainActivity : ComponentActivity() {
                         AssistantMainScreen(
                             state = uiState,
                             onToggleSound = viewModel::toggleSound,
-                            onStartVoiceSession = { viewModel.startVoiceSession() },
+                            onStartVoiceSession = viewModel::startVoiceSession,
+                            onReadReceivedMessage = viewModel::readReceivedMessage,
                             onTogglePauseSession = viewModel::togglePauseSession,
                             onStopVoiceSession = viewModel::stopVoiceSession,
                             onDismissContext = viewModel::dismissContext,
@@ -179,13 +188,29 @@ class MainActivity : ComponentActivity() {
         super.onStop()
     }
 
+    /** « C'est bon » à la voix : même effet que le bouton, et jamais d'envoi. */
+    private fun handleDraftAcceptedByVoice(canInsert: Boolean) {
+        if (canInsert) {
+            handleInsertCurrentDraft()
+            return
+        }
+        val draft = viewModel.uiState.value.currentDraft ?: return
+        copyDraft(draft)
+        viewModel.onDraftUsedByCopyOrShare()
+        viewModel.showInsertionFeedback("Message copié !")
+    }
+
+    private fun copyDraft(draft: DraftMessage) {
+        val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        clipboard?.setPrimaryClip(ClipData.newPlainText("Mon Assistant", draft.body))
+    }
+
     private fun handleInsertCurrentDraft() {
         val draft = viewModel.uiState.value.currentDraft ?: return
         if (!MonAssistantRuntime.isAccessibilityConnected()) {
-            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-            clipboard?.setPrimaryClip(ClipData.newPlainText("Mon Assistant", draft.body))
+            copyDraft(draft)
             viewModel.showInsertionFeedback(
-                "Service d'accessibilité inactif — texte copié dans le presse-papiers.",
+                "Je n'ai pas pu le coller tout seul. Il est copié : reste appuyé dans ton message, puis « Coller ».",
                 isWarning = true
             )
             return

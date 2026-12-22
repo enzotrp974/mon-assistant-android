@@ -124,7 +124,7 @@ class AutoLearningEngine(
     ): List<MemoryEntry> {
         val modelId = keyStore.getModelConfig().fastModel.trim().removePrefix("models/")
             .ifBlank { GeminiModelConfig.DEFAULT_FAST_MODEL }
-        val url = "https://generativelanguage.googleapis.com/v1beta/models/$modelId:generateContent"
+        val url = GeminiEndpoints.generateContent(modelId)
 
         val prompt = PromptBuilder.buildAutoLearningPrompt(
             draft = draft,
